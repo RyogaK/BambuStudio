@@ -1511,6 +1511,7 @@ void PrintObject::clear_support_layers()
             delete l;
         m_support_layers.clear();
         for (auto l : m_layers) {
+            l->support_island_anchors.clear();
             l->sharp_tails.clear();
             l->sharp_tails_height.clear();
             l->cantilevers.clear();
@@ -1650,6 +1651,7 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "support_on_build_plate_only"
             || opt_key == "support_critical_regions_only"
             || opt_key == "support_remove_small_overhang"
+            || opt_key == "support_anchor_small_islands"
             || opt_key == "enforce_support_layers"
             || opt_key == "support_filament"
             || opt_key == "support_line_width"
@@ -1902,9 +1904,9 @@ bool PrintObject::invalidate_step(PrintObjectStep step)
         invalidated |= m_print->invalidate_steps({ psSkirtBrim });
         m_slicing_params.valid = false;
     }
-    // BBS multi-diameter: the support merge plan reads which filaments the walls and fills of each layer extrude.
+    // Island anchors depend on the wall paths. The multi-diameter merge plan also reads fill extruders.
     if ((step == posPerimeters || step == posPrepareInfill || step == posInfill) &&
-        multi_nozzle_diameter_mode_enabled(m_print->full_print_config()))
+        (m_config.support_anchor_small_islands || multi_nozzle_diameter_mode_enabled(m_print->full_print_config())))
         invalidated |= this->invalidate_step(posSupportMaterial);
 
     // Wipe tower depends on the ordering of extruders, which in turn depends on everything.

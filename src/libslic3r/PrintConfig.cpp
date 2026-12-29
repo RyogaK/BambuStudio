@@ -6600,6 +6600,15 @@ void PrintConfigDef::init_fff_params()
     def->mode     = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
 
+    def = this->add("support_anchor_small_islands", coBool);
+    def->label = L("Anchor small islands");
+    def->category = L("Support");
+    def->tooltip = L("Use a small spot of support base filament under the first wall of isolated islands. "
+                     "Use automatic normal support, a different interface filament, zero top Z distance and zero interface spacing. "
+                     "The seam may move to the anchor. Direct contact with the model can leave a mark.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
     def = this->add("support_remove_small_overhang", coBool);
     def->label = L("Remove small overhangs");
     def->category = L("Support");

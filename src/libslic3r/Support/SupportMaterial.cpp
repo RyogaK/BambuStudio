@@ -373,6 +373,102 @@ static constexpr const std::initializer_list<SupporLayerType> support_types_inte
     SupporLayerType::sltRaftInterface, SupporLayerType::sltBottomContact, SupporLayerType::sltBottomInterface, SupporLayerType::sltTopContact, SupporLayerType::sltTopInterface
 };
 
+namespace {
+
+bool can_anchor_islands(const PrintObject &object)
+{
+    const auto &cfg = object.config();
+    if (!cfg.support_anchor_small_islands || !cfg.enable_support || cfg.support_type != stNormalAuto ||
+        object.slicing_parameters().has_raft() || !object.slicing_parameters().soluble_interface ||
+        cfg.support_interface_top_layers < 1 || cfg.support_interface_filament <= 0 ||
+        cfg.support_interface_spacing.value != 0. || cfg.enable_support_ironing || cfg.support_interface_loop_pattern ||
+        object.model_object()->is_seam_painted() ||
+        multi_nozzle_diameter_mode_enabled(object.print()->full_print_config()))
+        return false;
+
+    // Automatic base selection is unambiguous only on a single-material print.
+    const auto extruders = object.print()->object_extruders();
+    if (extruders.size() != 1)
+        return false;
+    const int model = int(extruders.front()) + 1;
+    return (cfg.support_filament == 0 || cfg.support_filament == model) && cfg.support_interface_filament != model;
+}
+
+Polygon anchor_disk(const Point &point, double radius)
+{
+    Polygon disk = make_circle_num_segments(radius, 24);
+    disk.translate(point);
+    return disk;
+}
+
+auto at_height(SupportGeneratorLayersPtr &layers, double z)
+{
+    return std::lower_bound(layers.begin(), layers.end(), z - EPSILON,
+                            [](const SupportGeneratorLayer *layer, double height) { return layer->print_z < height; });
+}
+
+// A zero-gap contact can share its height with the transition fill. Only transfer an area
+// that fits inside every trimmed interface layer and joins the existing base below.
+void install_island_anchors(PrintObject &object, const std::vector<Polylines> &anchors, const SupportParameters &params,
+                            SupportGeneratorLayersPtr &contacts, SupportGeneratorLayersPtr &interfaces,
+                            SupportGeneratorLayersPtr &transitions, SupportGeneratorLayerStorage &storage)
+{
+    const double width = params.support_material_flow.scaled_width();
+    for (size_t id = 1; id < anchors.size(); ++id) {
+        if (anchors[id].empty())
+            continue;
+        if (object.print()->canceled())
+            return;
+        SupportGeneratorLayersPtr roofs;
+        double z = object.get_layer(id)->bottom_z();
+        for (size_t i = 0; i < params.num_top_interface_layers; ++i) {
+            auto &layers = i == 0 ? contacts : interfaces;
+            auto it = at_height(layers, z);
+            if (it == layers.end() || std::abs((*it)->print_z - z) > EPSILON ||
+                (*it)->height <= EPSILON || (*it)->bridging)
+                break;
+            roofs.push_back(*it);
+            z = (*it)->bottom_print_z();
+        }
+        if (roofs.empty() || roofs.size() != params.num_top_interface_layers)
+            continue;
+        auto root = at_height(transitions, z);
+        if (root == transitions.end() || std::abs((*root)->print_z - z) > EPSILON)
+            continue;
+        const SupportGeneratorLayer *base_below = *root;
+
+        for (const Polyline &wall : anchors[id]) {
+            // Try the natural start first. Move along the same loop if it is near an edge.
+            for (const Point &point : wall.points) {
+                const Polygons tip{anchor_disk(point, 1.35 * width)};
+                const Polygons stem{anchor_disk(point, 1.75 * width)};
+                if (!diff(tip, roofs.front()->polygons).empty() || !diff(stem, base_below->polygons).empty() ||
+                    std::any_of(roofs.begin() + 1, roofs.end(), [&](const auto *roof) {
+                        return !diff(stem, roof->polygons).empty();
+                    }))
+                    continue;
+                for (SupportGeneratorLayer *roof : roofs) {
+                    auto it = at_height(transitions, roof->print_z);
+                    if (it == transitions.end() || std::abs((*it)->print_z - roof->print_z) > EPSILON) {
+                        auto &base = storage.allocate_unguarded(sltBase);
+                        base.print_z = roof->print_z;
+                        base.bottom_z = roof->bottom_z;
+                        base.height = roof->height;
+                        it = transitions.insert(it, &base);
+                    }
+                    const Polygons &disk = roof == roofs.front() ? tip : stem;
+                    roof->polygons = diff(roof->polygons, disk);
+                    (*it)->polygons = union_((*it)->polygons, disk);
+                }
+                object.get_layer(id)->support_island_anchors.push_back(point);
+                break;
+            }
+        }
+    }
+}
+
+} // namespace
+
 void PrintObjectSupportMaterial::generate(PrintObject &object)
 {
     BOOST_LOG_TRIVIAL(info) << "Support generator - Start";
@@ -397,7 +493,10 @@ void PrintObjectSupportMaterial::generate(PrintObject &object)
     // should the support material expose to the object in order to guarantee
     // that it will be effective, regardless of how it's built below.
     // If raft is to be generated, the 1st top_contact layer will contain the 1st object layer silhouette without holes.
-    SupportGeneratorLayersPtr top_contacts = this->top_contact_layers(object, buildplate_covered, layer_storage);
+    std::vector<Polylines> anchors;
+    if (can_anchor_islands(object))
+        anchors.resize(object.layer_count());
+    SupportGeneratorLayersPtr top_contacts = this->top_contact_layers(object, buildplate_covered, layer_storage, anchors);
     object.support_stage_times().detect +=
         Slic3r::Utils::get_current_milliseconds_time_monotonic() - support_detect_begin_time;
     if (top_contacts.empty())
@@ -483,6 +582,8 @@ void PrintObjectSupportMaterial::generate(PrintObject &object)
     const long long support_interface_begin_time = Slic3r::Utils::get_current_milliseconds_time_monotonic();
 	SupportGeneratorLayersPtr empty_layers;
     auto [interface_layers, base_interface_layers] = generate_interface_layers(*m_object_config, m_support_params, bottom_contacts, top_contacts, empty_layers, empty_layers, intermediate_layers, layer_storage);
+    if (!anchors.empty())
+        install_island_anchors(object, anchors, m_support_params, top_contacts, interface_layers, base_interface_layers, layer_storage);
     object.support_stage_times().interface_generate +=
         Slic3r::Utils::get_current_milliseconds_time_monotonic() - support_interface_begin_time;
 
@@ -2185,11 +2286,54 @@ static OverhangCluster* add_overhang(std::vector<OverhangCluster>& clusters, ExP
     return cluster;
 };
 
+// Limit anchoring to small islands that appear on this layer and continue on the next.
+// Use a wall vertex so the seam can be placed exactly on the selected tip.
+static Polylines island_anchor_walls(const Layer &layer, const SupportAnnotations &annotations, double width)
+{
+    Polylines result;
+    if (!layer.lower_layer || !layer.upper_layer)
+        return result;
+    const size_t id = layer.id();
+    for (const ExPolygon &island : layer.lslices) {
+        if (island.area() > 36. * width * width || !island.holes.empty() ||
+            overlaps(layer.lower_layer->lslices, island) || !overlaps(layer.upper_layer->lslices, island))
+            continue;
+        const BoundingBox box = get_extents(island);
+        if (box.size().maxCoeff() > 12. * width)
+            continue;
+
+        for (const LayerRegion *region : layer.regions()) {
+            auto it = std::find_if(region->perimeters.entities.begin(), region->perimeters.entities.end(),
+                [&](const ExtrusionEntity *wall) {
+                    return box.contains(wall->first_point()) && island.contains(wall->first_point());
+                });
+            if (it == region->perimeters.entities.end())
+                continue;
+            const ExtrusionEntity *wall = *it;
+            while (wall->is_collection())
+                wall = static_cast<const ExtrusionEntityCollection *>(wall)->entities.front();
+            if (!wall->is_loop())
+                break;
+            Polyline candidates = wall->as_polyline();
+            auto &points = candidates.points;
+            points.erase(std::remove_if(points.begin(), points.end(), [&](const Point &point) {
+                const Polygons footprint{anchor_disk(point, 1.75 * width)};
+                return (!annotations.blockers_layers.empty() && !intersection(footprint, annotations.blockers_layers[id]).empty()) ||
+                       (!annotations.buildplate_covered.empty() && !intersection(footprint, annotations.buildplate_covered[id]).empty());
+            }), points.end());
+            if (!points.empty())
+                result.push_back(std::move(candidates));
+            break;
+        }
+    }
+    return result;
+}
+
 // Generate top contact layers supporting overhangs.
 // For a soluble interface material synchronize the layer heights with the object, otherwise leave the layer height undefined.
 // If supports over bed surface only are requested, don't generate contact layers over an object.
 SupportGeneratorLayersPtr PrintObjectSupportMaterial::top_contact_layers(
-    const PrintObject &object, const std::vector<Polygons> &buildplate_covered, SupportGeneratorLayerStorage &layer_storage) const
+    const PrintObject &object, const std::vector<Polygons> &buildplate_covered, SupportGeneratorLayerStorage &layer_storage, std::vector<Polylines> &anchors) const
 {
 #ifdef SLIC3R_DEBUG
     static int iRun = 0;
@@ -2448,6 +2592,8 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::top_contact_layers(
                 // Insert new layer even if there is no interface generated: Likely the support angle is not steep enough to require dense interface,
                 // however generating a sparse support will be useful for the object stability.
                 // if (! new_layer->polygons.empty())
+                if (!anchors.empty() && !new_layer->polygons.empty())
+                    anchors[layer_id] = island_anchor_walls(layer, annotations, m_support_params.support_material_flow.scaled_width());
                 contact_out[layer_id * 2] = new_layer;
                 if (bridging_layer != nullptr) {
                     bridging_layer->polygons = new_layer->polygons;
