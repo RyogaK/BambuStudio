@@ -244,7 +244,11 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
     bool invalidated = false;
 
     for (const t_config_option_key &opt_key : opt_keys) {
-        if (steps_gcode.find(opt_key) != steps_gcode.end()) {
+        if (opt_key == "is_infill_first" && std::any_of(m_objects.begin(), m_objects.end(),
+                [](const PrintObject *obj) { return obj->config().support_anchor_small_islands.value; })) {
+            osteps.emplace_back(posSupportMaterial);
+            steps.emplace_back(psGCodeExport);
+        } else if (steps_gcode.find(opt_key) != steps_gcode.end()) {
             // These options only affect G-code export or they are just notes without influence on the generated G-code,
             // so there is nothing to invalidate.
             steps.emplace_back(psGCodeExport);

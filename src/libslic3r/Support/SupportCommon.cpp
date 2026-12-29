@@ -2616,17 +2616,23 @@ void generate_support_toolpaths(
                 filler->spacing = interface_flow.spacing();
                 const double density = std::min(1., interface_flow.spacing() /
                     (config.support_interface_spacing.value + interface_flow.spacing()));
+                const auto &anchors = base_interface_layer.layer->anchor_polygons;
+                const auto &regions = base_interface_layer.polygons_to_extrude();
+                const bool separate = !anchors.empty() && density < 1.;
                 filler->link_max_length = coord_t(scale_(filler->spacing * link_max_length_factor / density));
-                fill_expolygons_generate_paths(
-                    // Destination
-                    base_interface_layer.extrusions,
-                    //base_layer_interface.extrusions,
-                    // Regions to fill
-                    union_safety_offset_ex(base_interface_layer.polygons_to_extrude()),
-                    // Filler and its parameters
-                    filler, float(density),
-                    // Extrusion parameters
-                    ExtrusionRole::erSupportTransition, interface_flow);
+                fill_expolygons_generate_paths(base_interface_layer.extrusions,
+                    separate ? union_safety_offset_ex(diff(regions, anchors)) : union_safety_offset_ex(regions),
+                    filler, float(density), ExtrusionRole::erSupportTransition, interface_flow);
+                if (separate) {
+                    // The configured spacing still applies to the rest of the transition.
+                    std::unique_ptr<Fill> dense(Fill::new_from_type(ipRectilinear));
+                    dense->set_bounding_box(bbox_object);
+                    dense->angle = support_interface_angle;
+                    dense->spacing = interface_flow.spacing();
+                    dense->link_max_length = coord_t(scale_(dense->spacing * link_max_length_factor));
+                    fill_expolygons_generate_paths(base_interface_layer.extrusions,
+                        union_safety_offset_ex(anchors), dense.get(), 1.f, ExtrusionRole::erSupportTransition, interface_flow);
+                }
             }
 
             // Base support or flange.

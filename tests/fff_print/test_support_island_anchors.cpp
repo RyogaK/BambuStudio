@@ -5,7 +5,7 @@
 
 using namespace Slic3r;
 
-TEST_CASE("Normal supports anchor the first walls of a small isolated island", "[SupportIslandAnchor]")
+TEST_CASE("Normal supports anchor unsupported extrusion paths", "[SupportIslandAnchor]")
 {
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
     REQUIRE_FALSE(config.opt_bool("support_anchor_small_islands"));
@@ -15,7 +15,7 @@ TEST_CASE("Normal supports anchor the first walls of a small isolated island", "
     config.set_key_value("flush_volumes_matrix", new ConfigOptionFloats(std::vector<double>{0., 200., 200., 0.}));
     config.set_key_value("filament_diameter", new ConfigOptionFloats(std::vector<double>{1.75, 1.75}));
     config.set_key_value("filament_colour", new ConfigOptionStrings(std::vector<std::string>{"#FF0000", "#00FF00"}));
-    config.set_key_value("filament_type", new ConfigOptionStrings(std::vector<std::string>{"PLA", "PLA-S"}));
+    config.set_key_value("filament_type", new ConfigOptionStrings(std::vector<std::string>{"PLA", "PETG"}));
     config.set_key_value("single_extruder_multi_material", new ConfigOptionBool(true));
     config.option<ConfigOptionBools>("filament_is_support", true)->get_at(1) = true;
     config.set_deserialize_strict({
@@ -32,12 +32,23 @@ TEST_CASE("Normal supports anchor the first walls of a small isolated island", "
         mesh.translate(float(x), 0.f, float(z));
         object->add_volume(std::move(mesh), kind);
     };
-    box(0., 0., 6., 10.);
-    box(9., 6., 1.6, 4.);
-    box(14., 6., 6., 4.);
-    box(0., 10., 20., 1.);
+    bool zigzag = false;
+    bool supported_end = false;
+    SECTION("an open path has two independent ends and two turns on the last layer") { zigzag = true; }
+    SECTION("a supported end leaves the other end and both turns independent") { zigzag = supported_end = true; }
+    box(0., 0., 6., zigzag ? 6.2 : 10.);
+    if (zigzag) {
+        box(14., 6., 6., 0.2);
+        if (supported_end)
+            box(18.2, 0., 1.6, 6.);
+    } else {
+        box(9., 6., 1.6, 4.);
+        box(14., 6., 6., 4.);
+        box(0., 10., 20., 1.);
+    }
     bool expect_anchor = false;
-    bool expect_turn = false;
+    size_t turns = 0;
+    double turn_z = 6.2;
     auto add_taper = [&](float bottom) {
         TriangleMesh taper = make_prism(1.6f, 10.f - bottom, 6.f);
         taper.rotate_x(float(-PI / 2.));
@@ -48,7 +59,7 @@ TEST_CASE("Normal supports anchor the first walls of a small isolated island", "
     };
     SECTION("a tapered extension has a second anchor at its unsupported turn") {
         add_taper(6.2f);
-        expect_turn = true;
+        turns = 2;
     }
     SECTION("a blocker under the turn preserves the first anchor") {
         add_taper(6.2f);
@@ -56,7 +67,11 @@ TEST_CASE("Normal supports anchor the first walls of a small isolated island", "
         blocker.translate(8.f, 2.5f, 5.f);
         object->add_volume(std::move(blocker), ModelVolumeType::SUPPORT_BLOCKER);
     }
-    SECTION("a later extension of an established island is left alone") { add_taper(6.4f); }
+    SECTION("an established island still needs support at a later turn") {
+        add_taper(6.4f);
+        turns = 1;
+        turn_z = 6.4;
+    }
     SECTION("a supported post and a broad overhang do not get an anchor") { expect_anchor = true; }
     SECTION("an unprintable tip below the first wall does not block the support") {
         box(9.75, 5.6, 0.06, 0.4);
@@ -64,15 +79,31 @@ TEST_CASE("Normal supports anchor the first walls of a small isolated island", "
     }
     SECTION("off") { config.set_deserialize_strict({{"support_anchor_small_islands", "0"}}); }
     SECTION("respect a support blocker") { box(8., 4., 4., 4., ModelVolumeType::SUPPORT_BLOCKER); }
-    SECTION("respect a nonzero contact gap") { config.set_deserialize_strict({{"support_top_z_distance", "0.2"}}); }
+    SECTION("only the local tip crosses a nonzero contact gap") {
+        config.set_deserialize_strict({{"support_top_z_distance", "0.2"}});
+        expect_anchor = true;
+    }
+    SECTION("a single filament also needs a tip across a gap without interfaces") {
+        config.set_deserialize_strict({{"support_top_z_distance", "0.4"}, {"support_interface_filament", "0"},
+                                       {"support_interface_top_layers", "0"}, {"support_interface_bottom_layers", "0"}});
+        expect_anchor = true;
+    }
+    SECTION("automatic filament and a continuous zero-gap interface already support the path") {
+        config.set_deserialize_strict({{"support_interface_filament", "0"}});
+    }
     SECTION("same filament interface") { config.set_deserialize_strict({{"support_interface_filament", "1"}}); }
-    SECTION("sparse roof") { config.set_deserialize_strict({{"support_interface_spacing", "0.2"}}); }
+    SECTION("sparse roof") { config.set_deserialize_strict({{"support_interface_spacing", "0.2"}}); expect_anchor = true; }
 
+    SECTION("seam painting does not preclude a local anchor") {
+        object->volumes[1]->seam_facets.set_triangle_from_string(0, "8");
+        REQUIRE(object->is_seam_painted());
+        expect_anchor = true;
+    }
     SECTION("allow supports on the model") {
         config.set_deserialize_strict({{"support_on_build_plate_only", "0"}});
         expect_anchor = true;
     }
-    SECTION("respect an ironed interface") { config.set_deserialize_strict({{"enable_support_ironing", "1"}}); }
+    SECTION("respect an ironed interface") { config.set_deserialize_strict({{"enable_support_ironing", "1"}}); expect_anchor = true; }
     SECTION("the automatic base is unambiguous for one model filament") {
         config.set_deserialize_strict({{"support_filament", "0"}});
         expect_anchor = true;
@@ -81,18 +112,51 @@ TEST_CASE("Normal supports anchor the first walls of a small isolated island", "
     object->add_instance();
     object->ensure_on_bed();
     Print print;
+    if (zigzag)
+        config.set_deserialize_strict({{"support_anchor_small_islands", "0"}});
     print.auto_assign_extruders(object);
     print.apply(model, config);
     print.set_status_silent();
     print.set_no_check_flag(true);
     print.process();
-    const PrintObject &part = *print.objects().front();
+    PrintObject &part = *print.get_object(0);
+    if (zigzag) {
+        Layer *layer = part.layers().back();
+        REQUIRE(layer->print_z == Approx(6.2));
+        const Point origin = get_extents(layer->lslices).max;
+        const Points ends{origin + Point::new_scale(-5., -2.7), origin + Point::new_scale(-1., -3.4),
+                          origin + Point::new_scale(-5., -4.1), origin + Point::new_scale(-1., -4.8)};
+        // A change of extrusion role at the first turn must not split the path.
+        ExtrusionPath first(erPerimeter, 0.08, 0.4f, 0.2f), next(erOverhangPerimeter, 0.08, 0.4f, 0.2f);
+        first.polyline.points = {ends[0], ends[1]};
+        next.polyline.points = {ends[1], ends[2], ends[3]};
+        ExtrusionEntityCollection group;
+        group.append(ExtrusionMultiPath(ExtrusionPaths{first, next}));
+        layer->get_region(0)->perimeters.append(group);
+        config.set_deserialize_strict({{"support_anchor_small_islands", "1"}});
+        print.apply(model, config);
+        print.process();
+        const auto *support = part.get_support_layer_at_printz(6., EPSILON);
+        REQUIRE(support != nullptr);
+        const auto paths = support->support_fills.flatten();
+        Polygons tips;
+        for (const auto *path : paths.entities)
+            if (path->role() == erSupportTransition)
+                path->polygons_covered_by_width(tips, 0.f);
+        for (size_t i = 0; i < ends.size(); ++i) {
+            CAPTURE(i);
+            const bool anchored = std::any_of(tips.begin(), tips.end(), [&](const Polygon &poly) { return poly.contains(ends[i]); });
+            REQUIRE(anchored == !(supported_end && i == 3));
+        }
+        REQUIRE(layer->support_island_anchors.empty());
+        return;
+    }
     size_t count = 0;
     for (const Layer *layer : part.layers()) {
         for (const Point &point : layer->support_island_anchors) {
             ++count;
-            const bool turn = expect_turn && count == 2;
-            REQUIRE(layer->bottom_z() == Approx(turn ? 6.2 : 6.));
+            const bool turn = turns && count >= 2;
+            REQUIRE(layer->bottom_z() == Approx(turn ? turn_z : 6.));
             double z = layer->bottom_z();
             for (int i = 0; i < (turn ? 4 : 3); ++i) {
                 bool covered = false;
@@ -114,7 +178,7 @@ TEST_CASE("Normal supports anchor the first walls of a small isolated island", "
             }
         }
     }
-    REQUIRE(count == size_t(expect_anchor) + size_t(expect_turn));
+    REQUIRE(count == size_t(expect_anchor) + turns);
     if (expect_anchor) {
         config.set_deserialize_strict({{"support_anchor_small_islands", "0"}});
         print.apply(model, config);

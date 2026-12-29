@@ -1808,14 +1808,6 @@ void SeamPlacer::place_seam(const Layer *layer, ExtrusionLoop &loop, bool extern
         satisfy_angle_threshold = layer_perimeters.points[seam_index].enable_scarf_seam;
     }
 
-    // Match only the wall selected during support generation, even if the island has inner walls.
-    for (const Point &anchor : layer->support_island_anchors) {
-        if (loop.split_at_vertex(anchor)) {
-            satisfy_angle_threshold = false;
-            return;
-        }
-    }
-
     Point seam_point = Point::new_scale(seam_position.x(), seam_position.y());
 
     if (const SeamCandidate &perimeter_point = layer_perimeters.points[seam_index];

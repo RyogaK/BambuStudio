@@ -14,8 +14,8 @@ namespace Slic3r {
 class PrintObject;
 class PrintConfig;
 class PrintObjectConfig;
-struct IslandAnchorWall;
-using IslandAnchorLayers = std::vector<std::vector<IslandAnchorWall>>;
+struct IslandAnchorLayer;
+using IslandAnchorLayers = std::vector<IslandAnchorLayer>;
 
 using LayerIndex = int;
 

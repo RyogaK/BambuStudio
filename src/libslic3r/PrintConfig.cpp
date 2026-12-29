@@ -6601,11 +6601,13 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionBool(false));
 
     def = this->add("support_anchor_small_islands", coBool);
-    def->label = L("Anchor small islands");
+    def->label = L("Anchor unsupported paths");
     def->category = L("Support");
-    def->tooltip = L("Use a small spot of support base filament under the first wall of a small island and tight overhanging turns on its next layer. "
-                     "Use automatic normal support, a different interface filament, zero top Z distance and zero interface spacing. "
-                     "The seam may move to the anchor. Direct contact with the model can leave a mark.");
+    def->tooltip = L("Check islands, open path ends and tight turns on every layer of automatic normal support. "
+                     "Small tips of the model filament touch the model directly, overriding the top Z distance only at those points. "
+                     "Use a single model filament and matching or automatic support base filament. "
+                     "Anchored walls start on a tip even if a seam is painted. Scarf seams are skipped on these walls. "
+                     "Direct contact can leave marks and may require cutting.");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
 

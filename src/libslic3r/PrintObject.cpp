@@ -1652,6 +1652,7 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "support_critical_regions_only"
             || opt_key == "support_remove_small_overhang"
             || opt_key == "support_anchor_small_islands"
+            || (opt_key == "seam_position" && m_config.support_anchor_small_islands)
             || opt_key == "enforce_support_layers"
             || opt_key == "support_filament"
             || opt_key == "support_line_width"
