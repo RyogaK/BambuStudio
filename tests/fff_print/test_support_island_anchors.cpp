@@ -5,7 +5,7 @@
 
 using namespace Slic3r;
 
-TEST_CASE("Normal supports anchor only the first wall of a small isolated island", "[SupportIslandAnchor]")
+TEST_CASE("Normal supports anchor the first walls of a small isolated island", "[SupportIslandAnchor]")
 {
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
     REQUIRE_FALSE(config.opt_bool("support_anchor_small_islands"));
@@ -37,6 +37,26 @@ TEST_CASE("Normal supports anchor only the first wall of a small isolated island
     box(14., 6., 6., 4.);
     box(0., 10., 20., 1.);
     bool expect_anchor = false;
+    bool expect_turn = false;
+    auto add_taper = [&](float bottom) {
+        TriangleMesh taper = make_prism(1.6f, 10.f - bottom, 6.f);
+        taper.rotate_x(float(-PI / 2.));
+        taper.translate(9.8f, 1.6f, 0.5f * (10.f + bottom));
+        object->add_volume(std::move(taper));
+        config.set_deserialize_strict({{"detect_overhang_wall", "1"}, {"seam_position", "back"}});
+        expect_anchor = true;
+    };
+    SECTION("a tapered extension has a second anchor at its unsupported turn") {
+        add_taper(6.2f);
+        expect_turn = true;
+    }
+    SECTION("a blocker under the turn preserves the first anchor") {
+        add_taper(6.2f);
+        TriangleMesh blocker = make_cube(3., 5., 2.);
+        blocker.translate(8.f, 2.5f, 5.f);
+        object->add_volume(std::move(blocker), ModelVolumeType::SUPPORT_BLOCKER);
+    }
+    SECTION("a later extension of an established island is left alone") { add_taper(6.4f); }
     SECTION("a supported post and a broad overhang do not get an anchor") { expect_anchor = true; }
     SECTION("an unprintable tip below the first wall does not block the support") {
         box(9.75, 5.6, 0.06, 0.4);
@@ -71,9 +91,10 @@ TEST_CASE("Normal supports anchor only the first wall of a small isolated island
     for (const Layer *layer : part.layers()) {
         for (const Point &point : layer->support_island_anchors) {
             ++count;
-            REQUIRE(layer->bottom_z() == Approx(6.));
+            const bool turn = expect_turn && count == 2;
+            REQUIRE(layer->bottom_z() == Approx(turn ? 6.2 : 6.));
             double z = layer->bottom_z();
-            for (int i = 0; i < 3; ++i) {
+            for (int i = 0; i < (turn ? 4 : 3); ++i) {
                 bool covered = false;
                 for (const SupportLayer *support : part.support_layers()) {
                     if (std::abs(support->print_z - z) > EPSILON)
@@ -93,7 +114,7 @@ TEST_CASE("Normal supports anchor only the first wall of a small isolated island
             }
         }
     }
-    REQUIRE(count == (expect_anchor ? 1 : 0));
+    REQUIRE(count == size_t(expect_anchor) + size_t(expect_turn));
     if (expect_anchor) {
         config.set_deserialize_strict({{"support_anchor_small_islands", "0"}});
         print.apply(model, config);

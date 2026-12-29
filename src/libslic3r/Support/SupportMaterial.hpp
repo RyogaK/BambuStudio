@@ -14,6 +14,8 @@ namespace Slic3r {
 class PrintObject;
 class PrintConfig;
 class PrintObjectConfig;
+struct IslandAnchorWall;
+using IslandAnchorLayers = std::vector<std::vector<IslandAnchorWall>>;
 
 using LayerIndex = int;
 
@@ -83,7 +85,7 @@ private:
 	// Generate top contact layers supporting overhangs.
 	// For a soluble interface material synchronize the layer heights with the object, otherwise leave the layer height undefined.
 	// If supports over bed surface only are requested, don't generate contact layers over an object.
-	SupportGeneratorLayersPtr top_contact_layers(const PrintObject &object, const std::vector<Polygons> &buildplate_covered, SupportGeneratorLayerStorage &layer_storage, std::vector<Polylines> &anchors) const;
+	SupportGeneratorLayersPtr top_contact_layers(const PrintObject &object, const std::vector<Polygons> &buildplate_covered, SupportGeneratorLayerStorage &layer_storage, IslandAnchorLayers &anchors) const;
 
 	// Generate bottom contact layers supporting the top contact layers.
 	// For a soluble interface material synchronize the layer heights with the object, 

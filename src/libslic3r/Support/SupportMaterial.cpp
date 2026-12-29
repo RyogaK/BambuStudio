@@ -373,13 +373,20 @@ static constexpr const std::initializer_list<SupporLayerType> support_types_inte
     SupporLayerType::sltRaftInterface, SupporLayerType::sltBottomContact, SupporLayerType::sltBottomInterface, SupporLayerType::sltTopContact, SupporLayerType::sltTopInterface
 };
 
+struct IslandAnchorWall {
+    struct Candidate { Point seam, center; };
+    std::vector<Candidate> tips;
+    bool extension = false;
+};
+
 namespace {
 
 // Express footprint limits in support line widths so they scale with the extrusion.
-constexpr double max_island_area = 36.;
-constexpr double max_wall_span   = 12.;
-constexpr double tip_radius      = 1.35;
-constexpr double stem_radius     = 1.5;
+constexpr double max_island_area    = 36.;
+constexpr double max_extension_area = 4. * max_island_area;
+constexpr double max_wall_span      = 12.;
+constexpr double tip_radius         = 1.35;
+constexpr double stem_radius        = 1.5;
 
 bool can_anchor_islands(const PrintObject &object)
 {
@@ -412,9 +419,18 @@ auto at_height(SupportGeneratorLayersPtr &layers, double z)
                             [](const SupportGeneratorLayer *layer, double height) { return layer->print_z < height; });
 }
 
+SupportGeneratorLayer *covered_layer(SupportGeneratorLayersPtr &layers, double z, const Polygons &disk)
+{
+    auto it = at_height(layers, z);
+    if (it == layers.end() || std::abs((*it)->print_z - z) > EPSILON ||
+        (*it)->height <= EPSILON || (*it)->bridging || !diff(disk, (*it)->polygons).empty())
+        return nullptr;
+    return *it;
+}
+
 // A zero-gap contact can share its height with the transition fill. Only transfer an area
 // that fits inside every trimmed interface layer and joins the existing base below.
-void install_island_anchors(PrintObject &object, const std::vector<Polylines> &anchors, const SupportParameters &params,
+void install_island_anchors(PrintObject &object, const IslandAnchorLayers &anchors, const SupportParameters &params,
                             SupportGeneratorLayersPtr &contacts, SupportGeneratorLayersPtr &interfaces,
                             SupportGeneratorLayersPtr &transitions, SupportGeneratorLayerStorage &storage)
 {
@@ -424,33 +440,34 @@ void install_island_anchors(PrintObject &object, const std::vector<Polylines> &a
             continue;
         if (object.print()->canceled())
             return;
-        SupportGeneratorLayersPtr roofs;
-        double z = object.get_layer(id)->bottom_z();
-        for (size_t i = 0; i < params.num_top_interface_layers; ++i) {
-            auto &layers = i == 0 ? contacts : interfaces;
-            auto it = at_height(layers, z);
-            if (it == layers.end() || std::abs((*it)->print_z - z) > EPSILON ||
-                (*it)->height <= EPSILON || (*it)->bridging)
-                break;
-            roofs.push_back(*it);
-            z = (*it)->bottom_print_z();
-        }
-        if (roofs.empty() || roofs.size() != params.num_top_interface_layers)
-            continue;
-        auto root = at_height(transitions, z);
-        if (root == transitions.end() || std::abs((*root)->print_z - z) > EPSILON)
-            continue;
-        const SupportGeneratorLayer *base_below = *root;
-
-        for (const Polyline &wall : anchors[id]) {
-            // Try the natural start first. Move along the same loop if it is near an edge.
-            for (const Point &point : wall.points) {
-                const Polygons tip{anchor_disk(point, tip_radius * width)};
-                const Polygons stem{anchor_disk(point, stem_radius * width)};
-                if (!diff(tip, roofs.front()->polygons).empty() || !diff(stem, base_below->polygons).empty() ||
-                    std::any_of(roofs.begin() + 1, roofs.end(), [&](const auto *roof) {
-                        return !diff(stem, roof->polygons).empty();
-                    }))
+        for (const auto &wall : anchors[id]) {
+            for (const auto &candidate : wall.tips) {
+                const Polygons tip{anchor_disk(candidate.center, tip_radius * width)};
+                const Polygons stem{anchor_disk(candidate.center, stem_radius * width)};
+                double z = object.get_layer(id)->bottom_z();
+                auto *contact = covered_layer(contacts, z, tip);
+                if (!contact)
+                    continue;
+                SupportGeneratorLayersPtr roofs{contact};
+                z = contact->bottom_print_z();
+                // A growing island may sit one layer above a neighbouring top contact.
+                // Follow that contact down through its own interface to the base.
+                if (wall.extension) {
+                    if (auto *neighbour = covered_layer(contacts, z, stem)) {
+                        roofs.push_back(neighbour);
+                        z = neighbour->bottom_print_z();
+                    }
+                }
+                size_t remaining = params.num_top_interface_layers - 1;
+                while (remaining > 0) {
+                    auto *dense = covered_layer(interfaces, z, stem);
+                    if (!dense)
+                        break;
+                    roofs.push_back(dense);
+                    z = dense->bottom_print_z();
+                    --remaining;
+                }
+                if (remaining || !covered_layer(transitions, z, stem))
                     continue;
                 for (SupportGeneratorLayer *roof : roofs) {
                     auto it = at_height(transitions, roof->print_z);
@@ -465,11 +482,77 @@ void install_island_anchors(PrintObject &object, const std::vector<Polylines> &a
                     roof->polygons = diff(roof->polygons, disk);
                     (*it)->polygons = union_((*it)->polygons, disk);
                 }
-                object.get_layer(id)->support_island_anchors.push_back(point);
+                object.get_layer(id)->support_island_anchors.push_back(candidate.seam);
                 break;
             }
         }
     }
+}
+
+const ExtrusionLoop *first_wall(const Layer &layer, const ExPolygon &island)
+{
+    const BoundingBox box = get_extents(island);
+    for (const LayerRegion *region : layer.regions()) {
+        for (const ExtrusionEntity *entity : region->perimeters.entities) {
+            if (!box.contains(entity->first_point()) || !island.contains(entity->first_point()))
+                continue;
+            while (entity->is_collection())
+                entity = static_cast<const ExtrusionEntityCollection *>(entity)->entities.front();
+            return entity->is_loop() ? static_cast<const ExtrusionLoop *>(entity) : nullptr;
+        }
+    }
+    return nullptr;
+}
+
+// A small, fully overhanging loop fits over a single central tip. For a longer
+// wall, look for an acute reversal within an overhang and support both legs.
+IslandAnchorWall overhanging_turns(const ExtrusionLoop &loop, double width, bool rear)
+{
+    IslandAnchorWall wall;
+    wall.extension = true;
+    if (loop.paths.empty())
+        return wall;
+    if (loop.length() <= 6. * width && std::all_of(loop.paths.begin(), loop.paths.end(),
+            [](const ExtrusionPath &path) { return path.role() == erOverhangPerimeter; })) {
+        const Polyline line = loop.as_polyline();
+        if (line.points.empty())
+            return wall;
+        const Point center = get_extents(line).center();
+        auto closest = std::min_element(line.points.begin(), line.points.end(), [&](const Point &a, const Point &b) {
+            return (a - center).cast<double>().squaredNorm() < (b - center).cast<double>().squaredNorm();
+        });
+        if ((*closest - center).cast<double>().norm() < tip_radius * width)
+            wall.tips.push_back({*closest, center});
+        return wall;
+    }
+    for (const ExtrusionPath &path : loop.paths) {
+        if (path.role() != erOverhangPerimeter)
+            continue;
+        const Points &points = path.polyline.points;
+        for (size_t i = 1; i + 1 < points.size(); ++i) {
+            const Vec2d a = (points[i - 1] - points[i]).cast<double>().normalized();
+            const Vec2d b = (points[i + 1] - points[i]).cast<double>().normalized();
+            if (a.dot(b) > std::cos(PI / 6.)) {
+                const Point inset = ((a + b).normalized() * (0.5 * width)).cast<coord_t>();
+                wall.tips.push_back({points[i], points[i] + inset});
+            }
+        }
+    }
+    if (rear)
+        std::stable_sort(wall.tips.begin(), wall.tips.end(), [](const auto &a, const auto &b) { return a.seam.y() > b.seam.y(); });
+    return wall;
+}
+
+bool has_overhanging_turn(const Layer &above, const ExPolygon &island, double width)
+{
+    for (const auto &next : above.lslices) {
+        if (next.area() > max_extension_area * width * width || !next.holes.empty() || intersection(island, next).empty())
+            continue;
+        const auto *loop = first_wall(above, next);
+        if (loop && !overhanging_turns(*loop, width, false).tips.empty())
+            return true;
+    }
+    return false;
 }
 
 } // namespace
@@ -505,12 +588,28 @@ void PrintObjectSupportMaterial::find_unprinted_islands(const PrintObject &objec
                 }
                 const BoundingBox box = get_extents(island).inflated(coord_t(width));
                 const Polygons margin = offset(ExPolygons{island}, width * 0.5);
-                if (std::none_of(paths->begin(), paths->end(), [&](const Polyline &path) {
-                        return box.overlap(get_extents(path)) && !intersection_pl(path, margin).empty();
-                    })) {
+                Polylines nearby;
+                for (const Polyline &path : *paths) {
+                    if (box.overlap(get_extents(path)) && !intersection_pl(path, margin).empty())
+                        nearby.push_back(path);
+                }
+                if (nearby.empty()) {
                     if (!printed)
                         printed.emplace(layer->lslices.begin(), layer->lslices.begin() + i);
                     continue;
+                }
+                // An island may be printable at one end and taper to an unprinted
+                // sliver at the other. Only clear a sliver under an overhanging turn.
+                if (layer->lower_layer && layer->upper_layer && !overlaps(support_slices(*layer->lower_layer), island) &&
+                    has_overhanging_turn(*layer->upper_layer, island, width)) {
+                    // Keep a two-line margin around all actual extrusions.
+                    const Polygons occupied = offset(nearby, float(2. * width));
+                    if (!diff(Polygons{island.contour}, occupied).empty()) {
+                        if (!printed)
+                            printed.emplace(layer->lslices.begin(), layer->lslices.begin() + i);
+                        append(*printed, intersection_ex(Polygons{island.contour}, occupied));
+                        continue;
+                    }
                 }
             }
             if (printed)
@@ -534,7 +633,7 @@ void PrintObjectSupportMaterial::generate(PrintObject &object)
     BOOST_LOG_TRIVIAL(info) << "Support generator - Creating top contacts";
     const long long support_detect_begin_time = Slic3r::Utils::get_current_milliseconds_time_monotonic();
 
-    std::vector<Polylines> anchors;
+    IslandAnchorLayers anchors;
     m_printed_slices.clear();
     if (can_anchor_islands(object)) {
         anchors.resize(object.layer_count());
@@ -2340,48 +2439,51 @@ static OverhangCluster* add_overhang(std::vector<OverhangCluster>& clusters, ExP
     return cluster;
 };
 
-// Limit anchoring to small islands that appear on this layer and continue on the next.
-// Use a wall vertex so the seam can be placed exactly on the selected tip.
-static Polylines island_anchor_walls(const Layer &layer, const ExPolygons &lower, const ExPolygons &upper,
-                                     const SupportAnnotations &annotations, double width, Polygons &new_contacts)
+// Inspect the first wall of a new island and the first layer that grows from it.
+static std::vector<IslandAnchorWall> island_anchor_walls(const Layer &layer, const ExPolygons &lower, const ExPolygons &upper,
+                                                         const ExPolygons *previous, const SupportAnnotations &annotations,
+                                                         double width, Polygons &new_contacts)
 {
-    Polylines result;
+    std::vector<IslandAnchorWall> result;
     const size_t id = layer.id();
+    const double max_area = max_island_area * width * width;
     for (const ExPolygon &island : layer.lslices) {
-        if (island.area() > max_island_area * width * width || !island.holes.empty() ||
-            overlaps(lower, island) || !overlaps(upper, island))
+        if (island.area() > max_extension_area * width * width || !island.holes.empty() || !overlaps(upper, island))
             continue;
-        const BoundingBox box = get_extents(island);
-
-        for (const LayerRegion *region : layer.regions()) {
-            auto it = std::find_if(region->perimeters.entities.begin(), region->perimeters.entities.end(),
-                [&](const ExtrusionEntity *wall) {
-                    return box.contains(wall->first_point()) && island.contains(wall->first_point());
-                });
-            if (it == region->perimeters.entities.end())
+        const bool growing = overlaps(lower, island);
+        if (growing) {
+            if (!previous || overlaps(*previous, island) ||
+                std::none_of(lower.begin(), lower.end(), [&](const ExPolygon &parent) {
+                    return parent.area() <= max_area && parent.holes.empty() && !intersection(parent, island).empty();
+                }))
                 continue;
-            const ExtrusionEntity *wall = *it;
-            while (wall->is_collection())
-                wall = static_cast<const ExtrusionEntityCollection *>(wall)->entities.front();
-            if (!wall->is_loop())
-                break;
-            Polyline candidates = wall->as_polyline();
-            if (get_extents(candidates).size().maxCoeff() > max_wall_span * width)
-                break;
-            auto &points = candidates.points;
-            points.erase(std::remove_if(points.begin(), points.end(), [&](const Point &point) {
-                const Polygons footprint{anchor_disk(point, stem_radius * width)};
-                return (!annotations.blockers_layers.empty() && !intersection(footprint, annotations.blockers_layers[id]).empty()) ||
-                       (!annotations.buildplate_covered.empty() && !intersection(footprint, annotations.buildplate_covered[id]).empty());
-            }), points.end());
-            if (!points.empty()) {
-                // A non-extruded slice can mask the first printable wall in overhang detection.
-                // Project only the missing contact through the normal grid and clearance checks.
-                if (overlaps(layer.lower_layer->lslices, island))
-                    new_contacts.emplace_back(anchor_disk(points.front(), stem_radius * width));
-                result.push_back(std::move(candidates));
-            }
-            break;
+        } else if (island.area() > max_area)
+            continue;
+        const auto *loop = first_wall(layer, island);
+        if (!loop)
+            continue;
+        IslandAnchorWall wall;
+        if (growing) {
+            wall = overhanging_turns(*loop, width, layer.object()->config().seam_position == spRear);
+        } else {
+            const Polyline line = loop->as_polyline();
+            if (get_extents(line).size().maxCoeff() > max_wall_span * width)
+                continue;
+            for (const Point &point : line.points)
+                wall.tips.push_back({point, point});
+        }
+        auto &tips = wall.tips;
+        tips.erase(std::remove_if(tips.begin(), tips.end(), [&](const auto &tip) {
+            const Polygons footprint{anchor_disk(tip.center, stem_radius * width)};
+            return (growing && !intersection(lower, footprint).empty()) ||
+                   (!annotations.blockers_layers.empty() && !intersection(footprint, annotations.blockers_layers[id]).empty()) ||
+                   (!annotations.buildplate_covered.empty() && !intersection(footprint, annotations.buildplate_covered[id]).empty());
+        }), tips.end());
+        if (!tips.empty()) {
+            // Project the missing contact through the normal grid and clearance checks.
+            if (overlaps(layer.lower_layer->lslices, island))
+                new_contacts.emplace_back(anchor_disk(tips.front().center, stem_radius * width));
+            result.push_back(std::move(wall));
         }
     }
     return result;
@@ -2391,7 +2493,7 @@ static Polylines island_anchor_walls(const Layer &layer, const ExPolygons &lower
 // For a soluble interface material synchronize the layer heights with the object, otherwise leave the layer height undefined.
 // If supports over bed surface only are requested, don't generate contact layers over an object.
 SupportGeneratorLayersPtr PrintObjectSupportMaterial::top_contact_layers(
-    const PrintObject &object, const std::vector<Polygons> &buildplate_covered, SupportGeneratorLayerStorage &layer_storage, std::vector<Polylines> &anchors) const
+    const PrintObject &object, const std::vector<Polygons> &buildplate_covered, SupportGeneratorLayerStorage &layer_storage, IslandAnchorLayers &anchors) const
 {
 #ifdef SLIC3R_DEBUG
     static int iRun = 0;
@@ -2639,6 +2741,7 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::top_contact_layers(
         if (!anchors.empty() && layer.lower_layer && layer.upper_layer) {
             Polygons new_contacts;
             anchors[layer_id] = island_anchor_walls(layer, support_slices(*layer.lower_layer), support_slices(*layer.upper_layer),
+                                                    layer.lower_layer->lower_layer ? &support_slices(*layer.lower_layer->lower_layer) : nullptr,
                                                     annotations, m_support_params.support_material_flow.scaled_width(), new_contacts);
             if (!new_contacts.empty()) {
                 contact_polygons = union_(contact_polygons, new_contacts);
