@@ -1891,6 +1891,9 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
                     model_volume_list_update_supports(model_object, model_object_new);
                 }
             } else if (model_custom_seam_data_changed(model_object, model_object_new)) {
+                for (const PrintObjectStatus &print_object_status : print_objects_range)
+                    if (print_object_status.print_object->config().support_anchor_small_islands)
+                        update_apply_status(print_object_status.print_object->invalidate_step(posSupportMaterial));
                 update_apply_status(this->invalidate_step(psGCodeExport));
             }
             if (brim_points_differ) {

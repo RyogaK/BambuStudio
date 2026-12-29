@@ -1,6 +1,7 @@
 #ifndef slic3r_SupportMaterial_hpp_
 #define slic3r_SupportMaterial_hpp_
 
+#include <optional>
 #include "Flow.hpp"
 #include "PrintConfig.hpp"
 #include "Slicing.hpp"
@@ -73,6 +74,10 @@ public:
 	void 		generate(PrintObject &object);
 
 private:
+    std::vector<std::optional<ExPolygons>> m_printed_slices;
+    const ExPolygons &support_slices(const Layer &layer) const;
+    void find_unprinted_islands(const PrintObject &object);
+
 	std::vector<Polygons> buildplate_covered(const PrintObject &object) const;
 
 	// Generate top contact layers supporting overhangs.

@@ -38,6 +38,10 @@ TEST_CASE("Normal supports anchor only the first wall of a small isolated island
     box(0., 10., 20., 1.);
     bool expect_anchor = false;
     SECTION("a supported post and a broad overhang do not get an anchor") { expect_anchor = true; }
+    SECTION("an unprintable tip below the first wall does not block the support") {
+        box(9.75, 5.6, 0.06, 0.4);
+        expect_anchor = true;
+    }
     SECTION("off") { config.set_deserialize_strict({{"support_anchor_small_islands", "0"}}); }
     SECTION("respect a support blocker") { box(8., 4., 4., 4., ModelVolumeType::SUPPORT_BLOCKER); }
     SECTION("respect a nonzero contact gap") { config.set_deserialize_strict({{"support_top_z_distance", "0.2"}}); }
@@ -90,4 +94,11 @@ TEST_CASE("Normal supports anchor only the first wall of a small isolated island
         }
     }
     REQUIRE(count == (expect_anchor ? 1 : 0));
+    if (expect_anchor) {
+        config.set_deserialize_strict({{"support_anchor_small_islands", "0"}});
+        print.apply(model, config);
+        print.process();
+        for (const Layer *layer : print.objects().front()->layers())
+            REQUIRE(layer->support_island_anchors.empty());
+    }
 }
