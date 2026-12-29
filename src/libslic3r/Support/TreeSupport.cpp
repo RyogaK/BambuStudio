@@ -3783,8 +3783,10 @@ void TreeSupport::generate()
 {
     if (!is_tree(m_object_config->support_type.value)) return;
 
+    prepare_anchors();
     if (m_support_params.support_style == smsTreeOrganic) {
         generate_tree_support_3D(*m_object, this, this->throw_on_cancel);
+        finish_anchors();
         return;
     }
     
@@ -3940,6 +3942,7 @@ void TreeSupport::generate()
     const long long support_toolpath_begin_time = Slic3r::Utils::get_current_milliseconds_time_monotonic();
     m_object->print()->set_status(70, _u8L("Generating support"));
     generate_toolpaths();
+    finish_anchors();
     m_object->support_stage_times().toolpath_generate +=
         Slic3r::Utils::get_current_milliseconds_time_monotonic() - support_toolpath_begin_time;
     profiler.stage_finish(STAGE_GENERATE_TOOLPATHS);
@@ -4118,7 +4121,7 @@ Polygons TreeSupport::get_trim_support_regions(
             break;
 
         bool is_overlap = is_layers_overlap(support_layer, object_layer);
-        for (const ExPolygon& expoly : object_layer.lslices) {
+        for (const ExPolygon& expoly : m_anchors.slices(object_layer)) {
             // BBS
             bool is_sharptail = !intersection_ex({ expoly }, object_layer.sharp_tails).empty();
             coordf_t trimming_offset = is_sharptail ? scale_(sharp_tail_xy_gap) :
@@ -7146,6 +7149,14 @@ void TreeSupport::generate_contact_points()
                     }
                 }
             }
+            if (!m_anchor_contacts.empty() && !m_anchor_contacts[layer_nr].empty()) {
+                is_sharp_tail = false;
+                set_overhang_top_z(top_z_at(layer_nr));
+                for (const Polygon &contact : m_anchor_contacts[layer_nr]) {
+                    const BoundingBox box = get_extents(contact);
+                    insert_point(box.center(), ExPolygon(contact), unscale<double>(box.size().x()) * 0.5, true, false);
+                }
+            }
             if (! vertical_enforcer_points_by_layers[layer_nr].empty())
                 set_overhang_top_z(top_z_at(layer_nr));
             for (auto& pt_and_normal : vertical_enforcer_points_by_layers[layer_nr]) {
@@ -7204,7 +7215,7 @@ void TreeSupport::insert_dropped_node(std::vector<SupportNode*>& nodes_layer, Su
     conflicting_node->support_roof_layers_below = std::max(conflicting_node->support_roof_layers_below, p_node->support_roof_layers_below);
 }
 
-TreeSupportData::TreeSupportData(const PrintObject &object, coordf_t xy_distance, coordf_t radius_sample_resolution)
+TreeSupportData::TreeSupportData(const PrintObject &object, coordf_t xy_distance, coordf_t radius_sample_resolution, const IslandAnchors *anchors)
     : m_xy_distance(xy_distance), m_radius_sample_resolution(radius_sample_resolution)
 {
     branch_scale_factor = tan(object.config().tree_support_branch_angle.value * M_PI / 180.);
@@ -7234,7 +7245,7 @@ TreeSupportData::TreeSupportData(const PrintObject &object, coordf_t xy_distance
         ExPolygons &outline            = m_layer_outlines[layer_nr];
         outline.clear();
         outline.reserve(layer->lslices.size());
-        for (const ExPolygon &poly : layer->lslices) { append(outline, union_ex_2( poly.simplify_p(scale_(m_radius_sample_resolution)))); }
+        for (const ExPolygon &poly : anchors ? anchors->slices(*layer) : layer->lslices) { append(outline, union_ex_2( poly.simplify_p(scale_(m_radius_sample_resolution)))); }
         // BBS multi-diameter: a merged band extrudes its retained footprint over the whole band, down to the
         // band bottom, where lslices may not contain it at all (a bridge underside sitting high in the band).
         // Overhang detection already places such an overhang at the band bottom, so the collision has to

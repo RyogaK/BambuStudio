@@ -1,7 +1,7 @@
 #ifndef slic3r_SupportMaterial_hpp_
 #define slic3r_SupportMaterial_hpp_
 
-#include <optional>
+#include "SupportAnchors.hpp"
 #include "Flow.hpp"
 #include "PrintConfig.hpp"
 #include "Slicing.hpp"
@@ -14,8 +14,6 @@ namespace Slic3r {
 class PrintObject;
 class PrintConfig;
 class PrintObjectConfig;
-struct IslandAnchorLayer;
-using IslandAnchorLayers = std::vector<IslandAnchorLayer>;
 
 using LayerIndex = int;
 
@@ -76,9 +74,7 @@ public:
 	void 		generate(PrintObject &object);
 
 private:
-    std::vector<std::optional<ExPolygons>> m_printed_slices;
-    const ExPolygons &support_slices(const Layer &layer) const;
-    void find_unprinted_islands(const PrintObject &object);
+    IslandAnchors m_anchors;
 
 	std::vector<Polygons> buildplate_covered(const PrintObject &object) const;
 

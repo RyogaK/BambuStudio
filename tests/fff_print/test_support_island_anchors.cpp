@@ -1,11 +1,12 @@
 #include <catch2/catch.hpp>
+#include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Print.hpp"
 
 using namespace Slic3r;
 
-TEST_CASE("Normal supports anchor unsupported extrusion paths", "[SupportIslandAnchor]")
+TEST_CASE("Automatic supports anchor unsupported extrusion paths", "[SupportIslandAnchor]")
 {
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
     REQUIRE_FALSE(config.opt_bool("support_anchor_small_islands"));
@@ -46,7 +47,32 @@ TEST_CASE("Normal supports anchor unsupported extrusion paths", "[SupportIslandA
         box(14., 6., 6., 4.);
         box(0., 10., 20., 1.);
     }
+    bool tree = false;
     bool expect_anchor = false;
+    SECTION("a hybrid tree meets the start with the inside edge of a hollow branch") {
+        tree = expect_anchor = true;
+        config.set_deserialize_strict({{"support_type", "tree(auto)"}, {"support_style", "tree_hybrid"}});
+    }
+    SECTION("a large tree diameter keeps the contact local") {
+        tree = expect_anchor = true;
+        config.set_deserialize_strict({{"support_type", "tree(auto)"}, {"support_style", "tree_hybrid"},
+                                       {"tree_support_tip_diameter", "5"}, {"tree_support_branch_diameter", "5"}});
+    }
+    SECTION("organic supports reach the start across a gap without an interface") {
+        tree = expect_anchor = true;
+        config.set_deserialize_strict({{"support_type", "tree(auto)"}, {"support_style", "tree_organic"},
+                                       {"support_top_z_distance", "0.2"}, {"support_interface_top_layers", "0"},
+                                       {"support_interface_filament", "1"}});
+    }
+    SECTION("an automatic tree respects a blocker") {
+        tree = true;
+        config.set_deserialize_strict({{"support_type", "tree(auto)"}});
+        box(7., 4., 6., 4., ModelVolumeType::SUPPORT_BLOCKER);
+    }
+    SECTION("manual trees do not acquire automatic tips") {
+        tree = true;
+        config.set_deserialize_strict({{"support_type", "tree(manual)"}});
+    }
     size_t turns = 0;
     double turn_z = 6.2;
     auto add_taper = [&](float bottom) {
@@ -158,6 +184,42 @@ TEST_CASE("Normal supports anchor unsupported extrusion paths", "[SupportIslandA
             const bool turn = turns && count >= 2;
             REQUIRE(layer->bottom_z() == Approx(turn ? turn_z : 6.));
             double z = layer->bottom_z();
+            if (tree) {
+                const SupportLayer *support = part.get_support_layer_at_printz(z, EPSILON);
+                REQUIRE(support != nullptr);
+                const auto paths = support->support_fills.flatten();
+                bool found = false;
+                for (const auto *path : paths.entities) {
+                    const Polyline line = path->as_polyline();
+                    if (line.points.empty() || (point - point.projection_onto(line)).cast<double>().norm() > scale_(0.03))
+                        continue;
+                    REQUIRE(path->role() == erSupportTransition);
+                    REQUIRE(line.first_point() == line.last_point());
+                    const Point center = get_extents(line).center();
+                    const auto *extrusion = dynamic_cast<const ExtrusionPath *>(path);
+                    REQUIRE(extrusion != nullptr);
+                    CHECK((point - center).cast<double>().norm() <= 2.5 * scale_(extrusion->width) + 2.);
+                    const auto shell = union_ex(path->polygons_covered_by_width());
+                    REQUIRE(shell.size() == 1);
+                    CHECK(shell.front().contains(point));
+                    CHECK_FALSE(shell.front().contains(center));
+                    const auto island = std::find_if(layer->lslices.begin(), layer->lslices.end(),
+                                                     [&](const ExPolygon &p) { return p.contains(point); });
+                    REQUIRE(island != layer->lslices.end());
+                    CHECK_FALSE(island->contains(center));
+                    const auto *lower = part.get_support_layer_at_printz(support->bottom_z(), EPSILON);
+                    REQUIRE(lower != nullptr);
+                    Polygons below;
+                    const auto lower_paths = lower->support_fills.flatten();
+                    for (const auto *other : lower_paths.entities)
+                        if (other->role() == erSupportTransition || other->role() == erSupportMaterial)
+                            other->polygons_covered_by_width(below, 0.f);
+                    CHECK_FALSE(intersection(shell, below).empty());
+                    found = true;
+                }
+                REQUIRE(found);
+                continue;
+            }
             for (int i = 0; i < (turn ? 4 : 3); ++i) {
                 bool covered = false;
                 for (const SupportLayer *support : part.support_layers()) {

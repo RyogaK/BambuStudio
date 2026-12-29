@@ -4823,7 +4823,7 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
 #ifdef SLIC3R_TREESUPPORTS_PROGRESS
             m_progress_multiplier, m_progress_offset,
 #endif // SLIC3R_TREESUPPORTS_PROGRESS
-            /* additional_excluded_areas */{} };
+            /* additional_excluded_areas */{}, &tree_support->anchor_geometry() };
 
         //FIXME generating overhangs just for the first mesh of the group.
         assert(processing.second.size() == 1);
@@ -4845,6 +4845,10 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
                 append(overhangs[i + num_raft_layers], polys);
             }
         }
+        const auto &contacts = tree_support->anchor_contacts();
+        for (size_t i = 1; i < contacts.size(); ++i)
+            if (!contacts[i].empty())
+                overhangs[i] = union_(overhangs[i], contacts[i]);
         // add vertical enforcer points
         std::vector<float> zs = zs_from_layers(print_object.layers());
         Polygon            base_circle = make_circle(scale_(0.5), SUPPORT_TREE_CIRCLE_RESOLUTION);

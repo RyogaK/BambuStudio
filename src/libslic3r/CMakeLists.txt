@@ -363,10 +363,13 @@ set(lisbslic3r_sources
     SlicingAdaptive.hpp
     Support/SupportCommon.cpp
     Support/SupportCommon.hpp
+    Support/SupportAnchors.cpp
+    Support/SupportAnchors.hpp
     Support/SupportMaterial.cpp
     Support/SupportMaterial.hpp
     Support/TreeSupport.hpp
     Support/TreeSupport.cpp
+    Support/TreeSupportAnchors.cpp
     Support/TreeSupport3D.hpp
     Support/TreeSupport3D.cpp
     Support/TreeModelVolumes.hpp
