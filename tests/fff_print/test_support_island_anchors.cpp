@@ -78,6 +78,19 @@ TEST_CASE("Automatic supports anchor unsupported extrusion paths", "[SupportIsla
         config.set_deserialize_strict({{"support_type", "tree(auto)"}, {"support_style", "tree_organic"},
                                        {"support_top_z_distance", "0.2"}, {"support_interface_filament", "1"}});
     }
+    SECTION("an organic tip crosses two gap layers") {
+        tree = true;
+        config.set_deserialize_strict({{"support_type", "tree(auto)"}, {"support_style", "tree_organic"},
+                                       {"layer_height", "0.1"}, {"support_top_z_distance", "0.2"},
+                                       {"support_line_width", "0.42"}, {"tree_support_tip_diameter", "0.8"},
+                                       {"wall_loops", "1"}, {"outer_wall_line_width", "0.55"},
+                                       {"tree_support_branch_angle", "20"}, {"tree_support_branch_diameter", "1.6"},
+                                       {"support_interface_filament", "1"}});
+        SECTION("the overhang leaves a path to the plate") { expect_anchor = true; }
+        SECTION("a blocker in the lower gap layer prevents the tip") {
+            box(7., 5.8, 6., 0.1, ModelVolumeType::SUPPORT_BLOCKER);
+        }
+    }
     SECTION("organic supports reach the start across a gap without an interface") {
         tree = expect_anchor = true;
         config.set_deserialize_strict({{"support_type", "tree(auto)"}, {"support_style", "tree_organic"},
