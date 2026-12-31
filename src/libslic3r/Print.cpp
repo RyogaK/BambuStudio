@@ -4508,6 +4508,9 @@ std::string PrintStatistics::finalize_output_path(const std::string &path_in) co
 #define JSON_OBJECT_NAME            "name"
 #define JSON_OBJECT_ANCHORS         "support_anchor_small_islands"
 #define JSON_LAYER_ANCHOR_SEAMS     "support_island_anchors"
+#define JSON_LAYER_ANCHOR_STARTS    "support_path_starts"
+#define JSON_LAYER_FLOATING_ISLANDS "floating_islands"
+#define JSON_LAYER_ANCHOR_LOWER     "anchor_lower_slices"
 #define JSON_IDENTIFY_ID          "identify_id"
 
 
@@ -5228,6 +5231,12 @@ void extract_layer(const json& layer_json, Layer& layer) {
 
     if (layer_json.contains(JSON_LAYER_ANCHOR_SEAMS))
         layer_json.at(JSON_LAYER_ANCHOR_SEAMS).get_to(layer.support_island_anchors);
+    if (layer_json.contains(JSON_LAYER_ANCHOR_STARTS))
+        layer_json.at(JSON_LAYER_ANCHOR_STARTS).get_to(layer.support_path_starts);
+    if (layer_json.contains(JSON_LAYER_FLOATING_ISLANDS))
+        layer_json.at(JSON_LAYER_FLOATING_ISLANDS).get_to(layer.floating_islands);
+    if (layer_json.contains(JSON_LAYER_ANCHOR_LOWER))
+        layer.anchor_lower_slices = std::make_shared<ExPolygons>(layer_json.at(JSON_LAYER_ANCHOR_LOWER).get<ExPolygons>());
 
     //slice_bboxes
     int sliced_bboxes_count = layer_json[JSON_LAYER_SLLICED_BBOXES].size();
@@ -5343,6 +5352,12 @@ int Print::export_cached_data(const std::string& directory, int& obj_cnt_exporte
 
         if (!layer->support_island_anchors.empty())
             layer_json[JSON_LAYER_ANCHOR_SEAMS] = layer->support_island_anchors;
+        if (!layer->support_path_starts.empty())
+            layer_json[JSON_LAYER_ANCHOR_STARTS] = layer->support_path_starts;
+        if (!layer->floating_islands.empty())
+            layer_json[JSON_LAYER_FLOATING_ISLANDS] = layer->floating_islands;
+        if (layer->anchor_lower_slices)
+            layer_json[JSON_LAYER_ANCHOR_LOWER] = *layer->anchor_lower_slices;
 
         //sliced_bbox
         for (const BoundingBox& slice_bbox : layer->lslices_bboxes) {

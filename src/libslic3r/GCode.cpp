@@ -5,6 +5,7 @@
 #include "ExtrusionEntity.hpp"
 #include "EdgeGrid.hpp"
 #include "Geometry/ConvexHull.hpp"
+#include "GCode/AnchoredStart.hpp"
 #include "GCode/PrintExtents.hpp"
 #include "GCode/WipeTower.hpp"
 #include "ShortestPath.hpp"
@@ -5421,8 +5422,10 @@ GCode::LayerResult GCode::process_layer(
                                     last ||
                                     // extrusions->first_point fits inside ith slice
                                     point_inside_surface(island_idx, extrusions->first_point())) {
-                                    if (islands[island_idx].by_region.empty())
+                                    if (islands[island_idx].by_region.empty()) {
+                                        islands[island_idx].floating = island_idx < layer.floating_islands.size() && layer.floating_islands[island_idx];
                                         islands[island_idx].by_region.assign(print.num_print_regions(), ObjectByExtruder::Island::Region());
+                                    }
                                     islands[island_idx].by_region[region.print_region_id()].append(entity_type, extrusions, entity_overrides);
                                     break;
                                 }
@@ -5854,6 +5857,7 @@ GCode::LayerResult GCode::process_layer(
                         return false;
                     };
 
+                    m_floating_island = island.floating;
                     //BBS: for first layer, we always print wall firstly to get better bed adhesive force
                     //This behaviour is same with cura
                     if (is_infill_first && !first_layer) {
@@ -5897,6 +5901,7 @@ GCode::LayerResult GCode::process_layer(
                         }
                         gcode += this->extrude_infill(print,by_region_specific, false);
                     }
+                    m_floating_island = false;
                     // ironing
                     gcode += this->extrude_infill(print,by_region_specific, true);
                     if (!filament_info.use_for_object)
@@ -6152,6 +6157,7 @@ GCode::LayerResult GCode::process_layer(
                         }
                         const auto &by_region_specific = entry.region_filter ? subset_storage : src;
 
+                        m_floating_island = island.floating;
                         if (is_infill_first && !first_layer) {
                             if (!has_wipe_tower && need_insert_timelapse_gcode_for_traditional
                                 && printer_structure == PrinterStructure::psI3
@@ -6173,6 +6179,7 @@ GCode::LayerResult GCode::process_layer(
                             }
                             gcode += this->extrude_infill(print, by_region_specific, false);
                         }
+                        m_floating_island = false;
                         gcode += this->extrude_infill(print, by_region_specific, true);
                     }
                 }
@@ -6562,6 +6569,29 @@ double GCode::get_path_speed(const ExtrusionPath &path)
     return speed;
 }
 
+namespace {
+
+AnchoredStart anchored_start(const FullPrintConfig &config, const Layer *layer, bool floating, bool anchored)
+{
+    if (!config.support_anchor_small_islands || (!config.support_anchor_limit_speed && !config.support_anchor_limit_acceleration) ||
+        !layer || !layer->lower_layer)
+        return {false, false, nullptr};
+    if (layer->anchor_lower_slices)
+        return {floating, anchored, layer->anchor_lower_slices.get()};
+    return {floating, anchored, &layer->lower_layer->lslices, &layer->lower_layer->lslices_bboxes};
+}
+
+bool anchored_endpoint(const Layer *layer, const ExtrusionPath &path)
+{
+    if (!layer || layer->support_path_starts.empty() ||
+        !(is_perimeter(path.role()) || (is_infill(path.role()) && path.role() != erIroning) || path.role() == erGapFill))
+        return false;
+    const auto &starts = layer->support_path_starts;
+    return std::find(starts.begin(), starts.end(), path.first_point()) != starts.end();
+}
+
+} // namespace
+
 std::string GCode::extrude_loop(ExtrusionLoop loop, std::string description, double speed)
 {
     // get a copy; don't modify the orientation of the original loop object otherwise
@@ -6623,9 +6653,11 @@ std::string GCode::extrude_loop(ExtrusionLoop loop, std::string description, dou
     loop.clip_end(clip_length, &paths);
     if (paths.empty()) return "";
 
+    const double loop_length = loop.length();
+    auto start = anchored_start(m_config, m_layer, m_floating_island, anchored);
     double small_peri_speed=-1;
     // apply the small perimeter speed
-    if (loop.length() <= SMALL_PERIMETER_LENGTH(NOZZLE_CONFIG(small_perimeter_threshold)))
+    if (loop_length <= SMALL_PERIMETER_LENGTH(NOZZLE_CONFIG(small_perimeter_threshold)))
         small_peri_speed = NOZZLE_CONFIG(small_perimeter_speed).get_abs_value(NOZZLE_CONFIG(outer_wall_speed));
 
     // extrude along the path
@@ -6692,7 +6724,7 @@ std::string GCode::extrude_loop(ExtrusionLoop loop, std::string description, dou
             // Then extrude it
             set_scarf_seam_start_flag(true);
             for (const auto &p : new_loop.get_all_paths()) {
-                gcode += this->_extrude(*p, description, speed_for_path(*p), set_holes_and_compensation_speed);
+                gcode += this->_extrude(*p, description, speed_for_path(*p), set_holes_and_compensation_speed, &start);
                 set_scarf_seam_start_flag(false);
             }
             set_last_scarf_seam_flag(true);
@@ -6721,7 +6753,7 @@ std::string GCode::extrude_loop(ExtrusionLoop loop, std::string description, dou
         }
 
         for (ExtrusionPaths::iterator path = paths.begin(); path != paths.end(); ++path) {
-            gcode += this->_extrude(*path, description, speed_for_path(*path), set_holes_and_compensation_speed);
+            gcode += this->_extrude(*path, description, speed_for_path(*path), set_holes_and_compensation_speed, &start);
         }
         set_last_scarf_seam_flag(false);
     }
@@ -6795,8 +6827,12 @@ std::string GCode::extrude_multi_path(ExtrusionMultiPath multipath, std::string 
 {
     // extrude along the path
     std::string gcode;
-    for (ExtrusionPath path : multipath.paths)
-        gcode += this->_extrude(path, description, speed);
+    if (multipath.paths.empty())
+        return gcode;
+    const auto &first = multipath.paths.front();
+    auto start = anchored_start(m_config, m_layer, m_floating_island, anchored_endpoint(m_layer, first));
+    for (const ExtrusionPath &path : multipath.paths)
+        gcode += this->_extrude(path, description, speed, false, &start);
 
     // BBS
     if (m_wipe.enable && FILAMENT_CONFIG(wipe)) {
@@ -6838,7 +6874,8 @@ std::string GCode::extrude_path(ExtrusionPath path, std::string description, dou
 {
 //    description += ExtrusionEntity::role_to_string(path.role());
     bool flag = path.get_customize_flag() == CustomizeFlag::cfFloatingVerticalShell;
-    std::string gcode = this->_extrude(path, description, speed,flag);
+    auto start = anchored_start(m_config, m_layer, m_floating_island, anchored_endpoint(m_layer, path));
+    std::string gcode = this->_extrude(path, description, speed, flag, &start);
     if (m_wipe.enable && FILAMENT_CONFIG(wipe)) {
         m_wipe.path = path.polyline;
         if (is_tree(this->config().support_type) && (path.role() == erSupportMaterial || path.role() == erSupportMaterialInterface || path.role() == erSupportTransition)) {
@@ -7494,7 +7531,7 @@ double GCode::calc_max_volumetric_speed(const double layer_height, const double 
     return res;
 }
 
-std::string GCode::_extrude(const ExtrusionPath &path, std::string description, double speed, bool use_seperate_speed, bool is_first_slope)
+std::string GCode::_extrude(const ExtrusionPath &path, std::string description, double speed, bool use_seperate_speed, AnchoredStart *start)
 {
     std::string gcode;
 
@@ -7545,7 +7582,10 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
     gcode += this->unretract();
     m_config.apply(m_calib_config);
 
-    // adjust acceleration
+    // Keep the actual bed test independent: it also affects extrusion and cooling.
+    const bool anchored = start && start->active() &&
+                          !path_touches_bed(path) && !path.is_force_no_extrusion();
+    unsigned int restore_acceleration = 0;
     if (NOZZLE_CONFIG(default_acceleration) > 0) {
         double acceleration;
         if (this->path_touches_bed(path) && NOZZLE_CONFIG(initial_layer_acceleration) > 0) {
@@ -7572,6 +7612,13 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
         }
         if (do_slowdown_by_height)
             acceleration = std::min(acceleration, desiredMaxAcc);
+        if (anchored && m_config.support_anchor_limit_acceleration) {
+            const double limit = AnchoredStart::limit(acceleration, NOZZLE_CONFIG(initial_layer_acceleration));
+            if (limit < acceleration) {
+                restore_acceleration = (unsigned int)floor(acceleration + 0.5);
+                acceleration = limit;
+            }
+        }
         m_writer.set_acceleration((unsigned int)floor(acceleration + 0.5));
 
         // Below 10000 mm/s^2 these sparse infill patterns stay quiet enough.
@@ -7775,6 +7822,9 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
 
     if (do_slowdown_by_height)
         speed = std::min(speed, desiredMaxSpeed);
+    const double normal_speed = speed;
+    if (anchored && m_config.support_anchor_limit_speed)
+        speed = AnchoredStart::limit(speed, NOZZLE_CONFIG(initial_layer_speed));
     double F = speed * 60;  // convert mm/sec to mm/min
 
     // extrude arc or line
@@ -7901,9 +7951,53 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
         }
     };
 
+    // End the limit within the current move if necessary, including on a
+    // fitted arc. Leave untouched moves and the original wipe path intact.
+    bool limiting = anchored && start->local();
+    auto restore_motion = [&] {
+        if (restore_acceleration)
+            m_writer.set_acceleration(restore_acceleration);
+        if (speed < normal_speed) {
+            if (cooling_extrude)
+                gcode += ";_EXTRUDE_END\n";
+            gcode += m_writer.set_speed(normal_speed * 60., "", comment);
+        }
+        limiting = false;
+    };
+
     double path_length = 0.;
     {
         std::string comment = GCodeWriter::full_gcode_comment ? description : "";
+        auto emit_move = [&](const Point &from, const Point &to, double length, const ArcSegment *arc = nullptr) {
+            auto emit = [&](const Point &a, const Point &b, double distance) {
+                if (arc)
+                    gcode += m_writer.extrude_arc_to_xy(point_to_gcode(b), point_to_gcode(arc->center) - point_to_gcode(a),
+                        e_per_mm * distance, arc->direction == ArcDirection::Arc_Dir_CCW, comment, path.is_force_no_extrusion());
+                else
+                    gcode += m_writer.extrude_to_xy(point_to_gcode(b), e_per_mm * distance, comment, path.is_force_no_extrusion());
+            };
+            // Do not create a sub-resolution move at the model boundary.
+            if (!limiting) {
+                emit(from, to, length);
+                return;
+            }
+            const double anchor_length = start->take(from, to, arc);
+            const double tolerance = m_config.resolution.value;
+            if (anchor_length < length - tolerance && (restore_acceleration != 0 || speed < normal_speed)) {
+                Point cut = from;
+                if (anchor_length > tolerance) {
+                    cut = AnchoredStart::split_point(from, to, length, anchor_length, arc);
+                    emit(from, cut, anchor_length);
+                    length -= anchor_length;
+                }
+                restore_motion();
+                emit(cut, to, length);
+            } else {
+                emit(from, to, length);
+                if (!start->local())
+                    restore_motion();
+            }
+        };
         //BBS: use G1 if not enable arc fitting or has no arc fitting result or in spiral_mode mode
         //Attention: G2 and G3 is not supported in spiral_mode mode
         // 支撑路径始终输出圆弧，不受 enable_arc_fitting 控制
@@ -7920,11 +8014,11 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
                 path_length += line_length;
 
                 if (sloped == nullptr) {
-                    gcode += m_writer.extrude_to_xy(
-                        this->point_to_gcode(line.b),
-                        e_per_mm * line_length,
-                        comment,path.is_force_no_extrusion());
+                    emit_move(line.a, line.b, line_length);
                 } else {
+                    // Preserve the existing Z and flow interpolation on scarf moves.
+                    if (limiting && std::isfinite(start->take(line.a, line.b)))
+                        restore_motion();
                     // Sloped extrusion
                     auto dE = e_per_mm * line_length;
                     auto [z_ratio, e_ratio, slope_speed] = sloped->interpolate(path_length / total_length);
@@ -7953,10 +8047,7 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
                         if (line_length < EPSILON)
                             continue;
                         path_length += line_length;
-                        gcode += m_writer.extrude_to_xy(
-                            this->point_to_gcode(line.b),
-                            e_per_mm * line_length,
-                            comment, path.is_force_no_extrusion());
+                        emit_move(line.a, line.b, line_length);
                         check_and_insert_timelapse(line.b);
                     }
                     break;
@@ -7968,14 +8059,8 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
                     // BBS: extursion cmd should E0 on cmd line
                     if (arc_length < EPSILON)
                         continue;
-                    const Vec2d center_offset = this->point_to_gcode(arc.center) - this->point_to_gcode(arc.start_point);
                     path_length += arc_length;
-                    gcode += m_writer.extrude_arc_to_xy(
-                            this->point_to_gcode(arc.end_point),
-                            center_offset,
-                            e_per_mm * arc_length,
-                            arc.direction == ArcDirection::Arc_Dir_CCW,
-                            comment, path.is_force_no_extrusion());
+                    emit_move(arc.start_point, arc.end_point, arc_length, &arc);
                     check_and_insert_timelapse(arc.end_point);
                     break;
                 }

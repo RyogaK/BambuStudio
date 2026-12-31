@@ -1512,6 +1512,9 @@ void PrintObject::clear_support_layers()
         m_support_layers.clear();
         for (auto l : m_layers) {
             l->support_island_anchors.clear();
+            l->support_path_starts.clear();
+            l->floating_islands.clear();
+            l->anchor_lower_slices.reset();
             l->sharp_tails.clear();
             l->sharp_tails_height.clear();
             l->cantilevers.clear();
@@ -1839,6 +1842,8 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "role_base_wipe_speed"
             || opt_key == "support_speed"
             || opt_key == "support_interface_speed"
+            || opt_key == "support_anchor_limit_speed"
+            || opt_key == "support_anchor_limit_acceleration"
             || opt_key == "smooth_speed_discontinuity_area"
             || opt_key == "smooth_coefficient"
             || opt_key == "overhang_1_4_speed"

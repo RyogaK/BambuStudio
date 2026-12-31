@@ -3336,6 +3336,8 @@ void TabPrint::build()
         optgroup->append_single_option_line("support_critical_regions_only");
         optgroup->append_single_option_line("support_remove_small_overhang");
         optgroup->append_single_option_line("support_anchor_small_islands");
+        optgroup->append_single_option_line("support_anchor_limit_speed");
+        optgroup->append_single_option_line("support_anchor_limit_acceleration");
         //optgroup->append_single_option_line("enforce_support_layers");
 
         optgroup = page->new_optgroup(L("Raft"), L"param_raft");

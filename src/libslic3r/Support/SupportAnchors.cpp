@@ -94,6 +94,7 @@ IslandAnchorWall IslandAnchorWall::from_path(const Polyline &path, bool loop, do
         for (const size_t i : {size_t(0), n - 1}) {
             const Vec2d inward = (p[i == 0 ? 1 : n - 2] - p[i]).cast<double>().normalized();
             wall.points.push_back({p[i], p[i] + (inward * (0.5 * width)).cast<coord_t>()});
+            wall.points.back().endpoint = true;
         }
     }
     auto add_turn = [&](size_t i) {
@@ -424,20 +425,22 @@ Polygons IslandAnchors::collect(const Layer &layer, const SupportParameters &par
     Polygons new_contacts;
     const size_t id = layer.id();
     std::vector<const ExtrusionLoop *> isolated;
-    const bool filtered = trimmed(layer.lower_layer->id());
+    sites.floating_islands.reserve(layer.lslices.size());
+    sites.lower_slices = m_printed_slices[layer.lower_layer->id()];
     const auto &boxes = layer.lower_layer->lslices_bboxes;
     for (size_t i = 0; i < layer.lslices.size(); ++i) {
         const ExPolygon &island = layer.lslices[i];
         const BoundingBox box = i < layer.lslices_bboxes.size() ? layer.lslices_bboxes[i] : get_extents(island);
         bool floating = true;
         for (size_t j = 0; j < lower.size(); ++j) {
-            if (!filtered && j < boxes.size() && !box.overlap(boxes[j]))
+            if (!sites.lower_slices && j < boxes.size() && !box.overlap(boxes[j]))
                 continue;
             if (lower[j].overlaps(island)) {
                 floating = false;
                 break;
             }
         }
+        sites.floating_islands.push_back(floating);
         if (floating)
             if (const auto *loop = first_wall(layer, island))
                 isolated.push_back(loop);
@@ -655,6 +658,8 @@ std::optional<Point> IslandAnchorWall::supported_seam(const ExPolygons &printed,
 // Support generators may rebuild their layers between detection and emission.
 void IslandAnchorLayer::apply_model_contacts(Layer &layer)
 {
+    layer.floating_islands = std::move(floating_islands);
+    layer.anchor_lower_slices = std::move(lower_slices);
     if (!model_seams.empty())
         layer.support_island_anchors = std::move(model_seams);
 }
@@ -683,7 +688,13 @@ void IslandAnchorLayer::reuse_contacts(Layer &layer, const Polygons &paths)
                 wall.closed = false;
             }
         }
-        wall.points.erase(std::remove_if(wall.points.begin(), wall.points.end(), covered), wall.points.end());
+        wall.points.erase(std::remove_if(wall.points.begin(), wall.points.end(), [&](const auto &point) {
+            if (!covered(point))
+                return false;
+            if (point.endpoint)
+                layer.support_path_starts.push_back(point.seam);
+            return true;
+        }), wall.points.end());
     }
 }
 
@@ -694,6 +705,8 @@ void IslandAnchorLayer::install(Layer &layer, const std::function<bool(const Isl
         auto install = [&](const IslandAnchorWall::Candidate &candidate) {
             if (!place(candidate))
                 return false;
+            if (candidate.endpoint)
+                layer.support_path_starts.push_back(candidate.seam);
             if (!pinned && wall.closed) {
                 layer.support_island_anchors.push_back(candidate.seam);
                 pinned = true;

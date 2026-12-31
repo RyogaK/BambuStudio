@@ -19,6 +19,7 @@ struct IslandAnchorWall {
         // A blocked normal may be retried from the side, but must not
         // influence seam choice unless the alternative fits.
         bool   needs_rotation = false;
+        bool   endpoint = false;
     };
     // A loop has one movable seam. Open ends and turns each need their own support.
     std::vector<Candidate> seams;
@@ -38,6 +39,8 @@ struct IslandAnchorLayer {
     std::vector<IslandAnchorWall> walls;
     Polygons keep_out;
     Points model_seams;
+    std::vector<bool> floating_islands;
+    std::shared_ptr<const ExPolygons> lower_slices;
 
     void apply_model_contacts(Layer &layer);
 

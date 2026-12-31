@@ -1,5 +1,9 @@
+#include <boost/filesystem.hpp>
+#include <fstream>
+#include "libslic3r/GCode/GCodeProcessor.hpp"
 #include <catch2/catch.hpp>
 #include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/GCode/AnchoredStart.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Print.hpp"
@@ -12,6 +16,8 @@ static DynamicPrintConfig anchor_config()
 {
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
     REQUIRE_FALSE(config.opt_bool("support_anchor_small_islands"));
+    REQUIRE(config.opt_bool("support_anchor_limit_speed"));
+    REQUIRE(config.opt_bool("support_anchor_limit_acceleration"));
     config.set_num_filaments(2);
     config.set_key_value("filament_map", new ConfigOptionInts(std::vector<int>{1, 1}));
     config.set_key_value("filament_volume_map", new ConfigOptionInts(std::vector<int>{0, 0}));
@@ -324,8 +330,21 @@ TEST_CASE("Automatic supports anchor unsupported extrusion paths", "[SupportIsla
             CAPTURE(i);
             const bool anchored = std::any_of(tips.begin(), tips.end(), [&](const Polygon &poly) { return poly.contains(ends[i]); });
             REQUIRE(anchored == !(supported_end && i == 3));
+            const auto &starts = layer->support_path_starts;
+            CHECK((std::find(starts.begin(), starts.end(), ends[i]) != starts.end()) ==
+                  (i == 0 || (i == 3 && !supported_end)));
         }
         REQUIRE(layer->support_island_anchors.empty());
+        const auto starts = layer->support_path_starts;
+        config.set_deserialize_strict({{"support_anchor_limit_speed", "0"}, {"support_anchor_limit_acceleration", "0"}});
+        print.apply(model, config);
+        CHECK(part.is_step_done(posSupportMaterial));
+        CHECK(layer->support_path_starts == starts);
+        config.set_deserialize_strict({{"support_anchor_small_islands", "0"}});
+        print.apply(model, config);
+        print.process();
+        CHECK(layer->support_path_starts.empty());
+        CHECK(layer->floating_islands.empty());
         return;
     }
     size_t count = 0;
@@ -702,6 +721,9 @@ TEST_CASE("A loop consumed by the seam gap cannot block the next island", "[Supp
     const auto &obstacles = anchors.slices(*lower);
     CHECK(std::any_of(obstacles.begin(), obstacles.end(), [&](const ExPolygon &poly) { return poly.contains(center); }) == printed);
     CHECK(tiny.contains(center));
+    REQUIRE(upper->floating_islands.size() == upper->lslices.size());
+    for (size_t i = 0; i < upper->lslices.size(); ++i)
+        CHECK(upper->floating_islands[i] == (!printed && upper->lslices[i].contains(center)));
     IslandAnchorLayer sites;
     anchors.collect(*upper, params, {}, {}, sites);
     const bool has_seam = std::any_of(sites.walls.begin(), sites.walls.end(), [](const IslandAnchorWall &wall) { return !wall.seams.empty(); });
@@ -776,6 +798,8 @@ TEST_CASE("A tree reaches an open start from an unobstructed direction", "[Suppo
         REQUIRE(blocked);
         return;
     }
+    const auto &starts = layer->support_path_starts;
+    CHECK((std::find(starts.begin(), starts.end(), start) != starts.end()) == !blocked);
     const auto tips = union_ex(support->support_fills.polygons_covered_by_width());
     auto hit = std::find_if(tips.begin(), tips.end(), [&](const ExPolygon &tip) { return tip.contains(start); });
     REQUIRE((hit != tips.end()) == !blocked);
@@ -790,4 +814,208 @@ TEST_CASE("A tree reaches an open start from an unobstructed direction", "[Suppo
         REQUIRE(below != nullptr);
         CHECK_FALSE(intersection_ex(*hit, below->support_fills.polygons_covered_by_width()).empty());
     }
+}
+
+TEST_CASE("New islands share one first layer across all their regions", "[SupportIslandAnchor]")
+{
+    DynamicPrintConfig config = anchor_config();
+    SECTION("normal supports") {}
+    SECTION("organic tree supports") {
+        config.set_deserialize_strict({{"support_type", "tree(auto)"}, {"support_style", "tree_organic"}});
+    }
+    SECTION("hybrid tree supports") {
+        config.set_deserialize_strict({{"support_type", "tree(auto)"}, {"support_style", "tree_hybrid"}});
+    }
+    Model model;
+    auto *object = model.add_object();
+    auto box = [object](float x, float z, float size, float height) {
+        auto mesh = make_cube(size, size, height);
+        mesh.translate(x, 0.f, z);
+        object->add_volume(std::move(mesh));
+    };
+    box(0., 0., 8., 5.);
+    box(14., 3., 10., 2.);
+    box(30., 3., 1.6, 2.);
+    box(0., 5., 32., 1.);
+    object->add_instance()->set_offset(Vec3d(80., 80., 0.));
+    object->ensure_on_bed();
+    Print print;
+    print.auto_assign_extruders(object);
+    print.apply(model, config);
+    print.set_status_silent();
+    print.set_no_check_flag(true);
+    print.process();
+    const auto &part = *print.get_object(0);
+    for (const Layer *layer : part.layers()) {
+        CAPTURE(layer->print_z);
+        if (!layer->lower_layer) {
+            CHECK(layer->floating_islands.empty());
+            continue;
+        }
+        REQUIRE(layer->floating_islands.size() == layer->lslices.size());
+        const bool starts = layer->bottom_z() == Approx(3.);
+        if (starts) {
+            REQUIRE(layer->lslices.size() == 3);
+            for (const ExPolygon &island : layer->lslices)
+                if (get_extents(island).min.x() != get_extents(layer->lslices).min.x())
+                    CHECK(std::any_of(layer->support_island_anchors.begin(), layer->support_island_anchors.end(),
+                                      [&](const Point &p) { return island.contains(p); }));
+        }
+        const auto left = get_extents(layer->lslices).min.x();
+        for (size_t i = 0; i < layer->lslices.size(); ++i)
+            CHECK(layer->floating_islands[i] == (starts && get_extents(layer->lslices[i]).min.x() != left));
+    }
+}
+
+TEST_CASE("Island motion follows the model footprint rather than path width", "[SupportIslandAnchor]")
+{
+    const Point origin(0, 0);
+    ExtrusionPath first(erOverhangPerimeter, 0.08, 0.4f, 0.2f);
+    first.polyline.points = {origin, Point::new_scale(0.4, 0.)};
+    ExtrusionPath next(erExternalPerimeter, 0.08, 0.42f, 0.2f);
+    next.polyline.points = {first.last_point(), Point::new_scale(10., 0.)};
+    const ExPolygons lower{ExPolygon(BoundingBox(Point::new_scale(4., -1.), Point::new_scale(6., 1.)).polygon())};
+    SECTION("new islands include unpinned walls and every infill line") {
+        for (const auto role : {erExternalPerimeter, erPerimeter, erBridgeInfill, erInternalInfill, erSolidInfill}) {
+            ExtrusionPath path(role, 0.08, 0.6f, 0.2f);
+            path.polyline.points = {origin, Point::new_scale(40., 0.)};
+            AnchoredStart island(true, false, &lower);
+            CHECK(std::isinf(island.take(path.first_point(), path.last_point())));
+            CHECK(std::isinf(island.take(next.first_point(), next.last_point())));
+        }
+    }
+    SECTION("only the supported approach of an existing island is limited") {
+        AnchoredStart regular(false, false, &lower);
+        CHECK(regular.take(first.first_point(), first.last_point()) == 0.);
+        AnchoredStart start(false, true, &lower);
+        CHECK(std::isinf(start.take(first.first_point(), first.last_point())));
+        CHECK(start.take(next.first_point(), next.last_point()) == Approx(3.6));
+        CHECK(start.take(first.first_point(), first.last_point()) == 0.);
+        std::reverse(next.polyline.points.begin(), next.polyline.points.end());
+        CHECK(AnchoredStart(false, true, &lower).take(next.first_point(), next.last_point()) == Approx(4.));
+    }
+    SECTION("a hole and a thin section stop at the first boundary in either direction") {
+        ExPolygon rim(BoundingBox(Point::new_scale(-2., -2.), Point::new_scale(2., 2.)).polygon());
+        rim.holes.push_back(BoundingBox(Point::new_scale(-1.9, -1.), Point::new_scale(1.9, 1.)).polygon());
+        const ExPolygons material{rim};
+        const Point end = Point::new_scale(3., 0.);
+        CHECK(AnchoredStart(false, true, &material).take(origin, end) == Approx(1.9));
+        CHECK(AnchoredStart(false, true, &material).take(Point::new_scale(1.95, 0.), end) == Approx(0.05));
+    }
+    SECTION("a disabled limit or an existing lower limit is respected") {
+        CHECK(AnchoredStart::limit(60., 20.) == 20.);
+        CHECK(AnchoredStart::limit(10., 20.) == 10.);
+        CHECK(AnchoredStart::limit(4000., 500.) == 500.);
+        CHECK(AnchoredStart::limit(300., 500.) == 300.);
+        CHECK(AnchoredStart::limit(4000., 0.) == 4000.);
+        CHECK(AnchoredStart::limit(0., 500.) == 0.);
+    }
+    SECTION("a change of speed splits lines and arcs on the original path") {
+        const Point a = Point::new_scale(1., 0.);
+        CHECK(AnchoredStart::split_point(origin, a, 1., 0.25, nullptr) == Point::new_scale(0.25, 0.));
+        for (const int sign : {-1, 1}) {
+            const Point b = Point::new_scale(0., sign);
+            ArcSegment arc(origin, scale_(1.), a, b, sign > 0 ? ArcDirection::Arc_Dir_CCW : ArcDirection::Arc_Dir_CW);
+            const ExPolygons band{ExPolygon(BoundingBox(Point::new_scale(-1., -2.), Point::new_scale(0.5, 2.)).polygon())};
+            AnchoredStart start(false, true, &band);
+            CHECK(start.take(a, b, &arc) == Approx(PI / 3.).margin(1e-5));
+            CHECK_FALSE(start.active());
+            const Point cut = AnchoredStart::split_point(a, b, PI / 2., PI / 4., &arc);
+            CHECK(std::abs(cut.x() - scale_(std::sqrt(0.5))) < 2.);
+            CHECK(std::abs(cut.y() - sign * scale_(std::sqrt(0.5))) < 2.);
+        }
+    }
+}
+
+TEST_CASE("Cached support contacts reproduce model starts and motion", "[SupportIslandAnchor]")
+{
+    namespace fs = boost::filesystem;
+    struct TempDirectory {
+        fs::path path = fs::temp_directory_path() / fs::unique_path();
+        ~TempDirectory() { boost::system::error_code ec; fs::remove_all(path, ec); }
+    } dir;
+    REQUIRE(fs::create_directory(dir.path));
+
+    DynamicPrintConfig config;
+    config.apply(anchor_config());
+    config.set_deserialize_strict({{"support_interface_filament", "1"}, {"support_top_z_distance", "0.2"},
+                                   {"initial_layer_speed", "5"}, {"initial_layer_acceleration", "500"},
+                                   {"enable_prime_tower", "0"}});
+    Model model;
+    auto *object = model.add_object();
+    object->add_volume(make_cube(8., 8., 5.));
+    auto upper = make_cube(8., 8., 2.);
+    upper.translate(14.f, 0.f, 3.f);
+    object->add_volume(std::move(upper));
+    object->add_instance()->set_offset(Vec3d(80., 80., 0.));
+    auto prepare = [&](Print &print) {
+        print.auto_assign_extruders(object);
+        print.apply(model, config);
+        print.set_status_silent();
+        print.set_no_check_flag(true);
+    };
+
+    Print fresh;
+    prepare(fresh);
+    fresh.process();
+    int count = 0;
+    REQUIRE(fresh.export_cached_data(dir.path.string(), count) == 0);
+    REQUIRE(count == 1);
+
+    Print cached;
+    prepare(cached);
+    REQUIRE(cached.load_cached_data(dir.path.string()) == 0);
+    const auto &layers = fresh.get_object(0)->layers();
+    const auto &restored = cached.get_object(0)->layers();
+    REQUIRE(restored.size() == layers.size());
+    size_t seams = 0;
+    for (size_t i = 0; i < layers.size(); ++i) {
+        CHECK(restored[i]->support_island_anchors == layers[i]->support_island_anchors);
+        CHECK(restored[i]->support_path_starts == layers[i]->support_path_starts);
+        CHECK(restored[i]->floating_islands == layers[i]->floating_islands);
+        seams += restored[i]->support_island_anchors.size();
+    }
+    REQUIRE(seams > 0);
+    cached.process(nullptr, true);
+    auto motions = [&](Print &print, const char *file) {
+        const auto path = (dir.path / file).string();
+        GCodeProcessorResult result;
+        print.export_gcode(path, &result, nullptr);
+        // The two boxes have equal sections. Only the right one starts at Z=3.2.
+        bool wall = false, fill = false, neighbor = false, next_layer = false;
+        for (const auto &move : result.moves) {
+            if (move.type != EMoveType::Extrude || !(is_perimeter(move.extrusion_role) || is_infill(move.extrusion_role)))
+                continue;
+            const bool right = move.position.x() > 91.f;
+            if (std::abs(move.position.z() - 3.2f) < EPSILON) {
+                if (right) {
+                    CHECK(move.feedrate <= 5.f + EPSILON);
+                    wall |= is_perimeter(move.extrusion_role);
+                    fill |= is_infill(move.extrusion_role);
+                } else
+                    neighbor |= move.feedrate > 5.f;
+            } else if (right && std::abs(move.position.z() - 3.4f) < EPSILON)
+                next_layer |= move.feedrate > 5.f;
+        }
+        CHECK(wall);
+        CHECK(fill);
+        CHECK(neighbor);
+        CHECK(next_layer);
+        std::ifstream input(path);
+        std::vector<std::string> commands;
+        for (std::string line; std::getline(input, line);)
+            if (line.rfind("G1 ", 0) == 0 || line.rfind("G2 ", 0) == 0 ||
+                line.rfind("G3 ", 0) == 0 || line.rfind("M204 ", 0) == 0)
+                commands.push_back(line);
+        return commands;
+    };
+    const auto expected = motions(fresh, "fresh.gcode");
+    REQUIRE(!expected.empty());
+    CHECK((expected == motions(cached, "cached.gcode")));
+
+    config.set_deserialize_strict({{"support_anchor_small_islands", "0"}});
+    Print disabled;
+    prepare(disabled);
+    REQUIRE(disabled.load_cached_data(dir.path.string()) == 0);
+    CHECK(disabled.get_object(0)->layers().empty());
 }

@@ -1113,6 +1113,8 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionBool,                support_critical_regions_only))
     ((ConfigOptionBool,                support_remove_small_overhang))
     ((ConfigOptionBool,                support_anchor_small_islands))
+    ((ConfigOptionBool,                support_anchor_limit_speed))
+    ((ConfigOptionBool,                support_anchor_limit_acceleration))
     ((ConfigOptionFloat,               support_top_z_distance))
     ((ConfigOptionFloat,               support_bottom_z_distance))
     ((ConfigOptionInt,                 enforce_support_layers))
