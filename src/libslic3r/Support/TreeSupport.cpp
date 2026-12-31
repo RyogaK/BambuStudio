@@ -4348,7 +4348,10 @@ void TreeSupport::draw_circles()
                     if (direct) {
                         const auto disk = tree_support_node_disk(node, branch_circle, branch_radius, branch_radius_scaled, SQUARE_SUPPORT);
                         if (node.direct_contact) {
-                            area = avoid_object_remove_extra_small_parts(disk, offset_ex(m_ts_data->m_layer_outlines[obj_layer_nr], scale_(m_ts_data->m_xy_distance)));
+                            coordf_t gap = m_ts_data->m_xy_distance;
+                            if (obj_layer_nr == 0)
+                                gap = std::max<coordf_t>(gap, config.support_object_first_layer_gap.value);
+                            area = avoid_object_remove_extra_small_parts(disk, offset_ex(m_ts_data->m_layer_outlines[obj_layer_nr], scale_(gap)));
                             append(relaxed_base_areas, area);
                         } else
                             area = avoid_object_remove_extra_small_parts(disk, get_draw_collision(node, false));
@@ -4402,7 +4405,14 @@ void TreeSupport::draw_circles()
                             for (const auto &expoly : area)
                                 brim_width = std::max(brim_width, expoly.map_moment_to_expansion(m_object_config->support_speed.values[0], node.dist_mm_to_top));
                         }
-                        area = safe_offset_inc(area, scale_(brim_width), get_node_collision(node, false), scale_(MIN_BRANCH_RADIUS * 0.5), 0, 1);
+                        // A tip on the bed already clears the first object layer. Keep its
+                        // footprint under the wall above, but let the brim respect the top gap.
+                        const auto &collision = get_node_collision(node, false);
+                        ExPolygons brim_collision;
+                        if (node.direct_contact)
+                            brim_collision = diff_ex(collision, area);
+                        area = safe_offset_inc(area, scale_(brim_width), node.direct_contact ? brim_collision : collision,
+                                               scale_(MIN_BRANCH_RADIUS * 0.5), 0, 1);
                     }
                     if (direct) {
                         append(base_areas, area);

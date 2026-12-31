@@ -744,6 +744,39 @@ TEST_CASE("A loop consumed by the seam gap cannot block the next island", "[Supp
     }
 }
 
+TEST_CASE("A hybrid tree can anchor a second-layer wall on the build plate", "[SupportIslandAnchor]")
+{
+    DynamicPrintConfig config = anchor_config();
+    config.set_deserialize_strict({{"support_type", "tree(auto)"}, {"support_style", "tree_hybrid"},
+                                   {"support_interface_filament", "1"}, {"support_top_z_distance", "0.22"},
+                                   {"support_interface_spacing", "0.5"}});
+    SECTION("with a support brim") { config.set_deserialize_strict({{"raft_first_layer_expansion", "5"}}); }
+    SECTION("without a support brim") { config.set_deserialize_strict({{"raft_first_layer_expansion", "0"}}); }
+    Model model;
+    ModelObject *object = model.add_object();
+    object->add_volume(make_cube(6., 6., 5.));
+    TriangleMesh island = make_cube(4., 4., 4.8);
+    island.translate(12.f, 0.f, 0.2f);
+    object->add_volume(std::move(island));
+    object->add_instance()->set_offset(Vec3d(80., 80., 0.));
+    object->ensure_on_bed();
+    Print print;
+    print.auto_assign_extruders(object);
+    print.apply(model, config);
+    print.set_status_silent();
+    print.set_no_check_flag(true);
+    print.process();
+    const PrintObject &part = *print.get_object(0);
+    const Layer *layer = part.get_layer(1);
+    REQUIRE(layer->support_island_anchors.size() == 1);
+    const SupportLayer *support = part.get_support_layer_at_printz(layer->bottom_z(), EPSILON);
+    REQUIRE(support != nullptr);
+    REQUIRE(support->bottom_z() == Approx(0.).margin(EPSILON));
+    const auto base = union_ex(support->support_fills.polygons_covered_by_width());
+    const Point &seam = layer->support_island_anchors.front();
+    REQUIRE(std::any_of(base.begin(), base.end(), [&](const ExPolygon &area) { return area.contains(seam); }));
+}
+
 TEST_CASE("A tree reaches an open start from an unobstructed direction", "[SupportIslandAnchor]")
 {
     DynamicPrintConfig config = anchor_config();
