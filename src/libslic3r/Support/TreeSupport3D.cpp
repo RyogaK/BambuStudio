@@ -2508,6 +2508,14 @@ void create_layer_pathing(const TreeModelVolumes &volumes, const TreeSupportSett
                 assert(!el.influence_area.empty());
                 SupportElement::ParentIndices parents;
                 parents.emplace_back(element_idx);
+                // The overhang excludes ordinary branches throughout its top gap.
+                // Carry only the validated tip's influence area through that gap
+                // and resume normal routing on the layer checked at seeding.
+                if (el.state.direct_tip_radius && el.state.distance_to_top + 1 < config.z_distance_top_layers) {
+                    move_bounds[layer_idx - 1].emplace_back(
+                        SupportElementState::propagate_down(el.state), std::move(parents), Polygons(el.influence_area));
+                    continue;
+                }
                 influence_areas.push_back({ el.state, parents });
             }
             increase_areas_one_layer(volumes, config, influence_areas, layer_idx, prev_layer, merge_this_layer, throw_on_cancel);
@@ -5811,7 +5819,8 @@ void organic_draw_branches(
                     //FIXME parallelize?
                     for (LayerIndex i = 0; i < LayerIndex(slices.size()); ++i) {
                         const auto &tip = branch.path.back()->state;
-                        if (branch.has_tip && tip.direct_tip_radius > 0 && layer_begin + i == tip.layer_idx) {
+                        const size_t depth = size_t(tip.layer_idx - (layer_begin + i));
+                        if (branch.has_tip && tip.direct_tip_radius > 0 && (depth == 0 || depth < config.z_distance_top_layers)) {
                             // Only the selected contact can enter the local top gap.
                             // No other branch may use this clearance.
                             slices[i] = intersection(slices[i], Polygons{IslandAnchors::disk(tip.target_position, tip.direct_tip_radius)});
