@@ -693,9 +693,10 @@ FloatingThickPolylines FillFloatingConcentric::resplit_order_loops(Point curr_po
             Polyline polyline = thick_polyline;
             auto bbox_line = get_extents(polyline);
 
+            const std::vector<Points> grid_input{ polyline.points };
             EdgeGrid::Grid grid;
             grid.set_bbox(bbox_line);
-            grid.create({ polyline.points }, scaled<coord_t>(10.), !all_extrusions[idx]->is_closed);
+            grid.create(grid_input, scaled<coord_t>(10.), !all_extrusions[idx]->is_closed);
             if (grid.has_intersecting_edges())
                 is_self_intersect = true;
         }
