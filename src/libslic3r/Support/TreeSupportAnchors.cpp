@@ -57,6 +57,11 @@ void TreeSupport::prepare_anchors()
     const size_t count = m_anchors.size();
     auto blockers = m_object->slice_support_blockers();
     m_object->project_and_append_custom_facets(false, EnforcerBlockerType::BLOCKER, blockers);
+    size_t contact_depth = 1;
+    if (m_support_params.support_style == smsTreeOrganic) {
+        const TreeSupport3D::TreeSupportSettings config{TreeSupport3D::TreeSupportMeshGroupSettings{*m_object}, m_slicing_params};
+        contact_depth = std::max(contact_depth, config.z_distance_top_layers);
+    }
     m_anchor_sites.resize(count);
     m_anchor_contacts.resize(count);
     tbb::parallel_for(size_t(1), count, [&](size_t id) {
@@ -73,16 +78,16 @@ void TreeSupport::prepare_anchors()
             return;
         const double width = m_support_params.support_material_flow.scaled_width();
         const Polygons bed = to_polygons(m_machine_border);
-        // Only the requested top contact may enter the gap. Test the
-        // *whole* tip against side walls, lower surfaces and blockers on
-        // the physical tip plane before reserving any ordinary overhang.
-        const double floor = layer.lower_layer->bottom_z() - m_slicing_params.gap_object_support;
+        // Check the entire vertical span of the tip before reserving an
+        // overhang. The bottom clearance still applies below that span.
+        const size_t first = id - std::min(id, contact_depth);
+        const double floor = m_object->get_layer(first)->bottom_z() - m_slicing_params.gap_object_support;
         Polygons obstacles;
         for (const Layer *l = layer.lower_layer; l && l->print_z > floor + EPSILON; l = l->lower_layer)
             polygons_append(obstacles, to_polygons(m_anchors.slices(*l)));
         const auto clearance = offset(union_ex(obstacles), float(scale_(m_support_params.gap_xy)));
-        if (id - 1 < blockers.size())
-            polygons_append(sites.keep_out, blockers[id - 1]);
+        for (size_t i = first; i < id && i < blockers.size(); ++i)
+            polygons_append(sites.keep_out, blockers[i]);
         const double resolution = scaled<double>(m_object->print()->config().resolution.value);
         auto &tips = m_anchor_contacts[id];
         using Candidate = IslandAnchorWall::Candidate;
