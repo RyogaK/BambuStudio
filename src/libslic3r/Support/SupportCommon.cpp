@@ -104,6 +104,8 @@ std::pair<SupportGeneratorLayersPtr, SupportGeneratorLayersPtr> generate_interfa
                 bottom = union_(std::move(top_interface_layer->polygons), bottom);
                 top_interface_layer->polygons.clear();
             }
+            if (!intermediate_layer.anchor_polygons.empty())
+                bottom = diff(bottom, intermediate_layer.anchor_polygons);
             if (! bottom.empty()) {
                 //FIXME Remove non-printable tiny islands, let them be printed using the base support.
                 //bottom = opening(std::move(bottom), minimum_island_radius);
@@ -2285,8 +2287,10 @@ void generate_support_toolpaths(
     const SupportGeneratorLayersPtr     &base_interface_layers,
     const std::vector<ExPolygons>       &cooldown_areas,
     std::vector<Polylines>              *lightning_infill_lines,
-    std::function<void()>                throw_on_cancel)
+    std::function<void()>                throw_on_cancel,
+    const std::vector<bool>             &skip_layers)
 {
+    assert(skip_layers.empty() || (skip_layers.size() == support_layers.size() && !slicing_params.has_raft()));
     std::vector<float>      angles { support_params.base_angle };
     if (config.support_base_pattern == smpRectilinearGrid)
         angles.push_back(support_params.interface_angle);
@@ -2414,7 +2418,7 @@ void generate_support_toolpaths(
     std::vector<LayerCache>             layer_caches(support_layers.size());
 
     tbb::parallel_for(tbb::blocked_range<size_t>(n_raft_layers, support_layers.size()),
-        [&config, &slicing_params, &support_params, &support_layers, &bottom_contacts, &top_contacts, &intermediate_layers, &interface_layers, &base_interface_layers, &cooldown_areas, &lightning_infill_lines, &layer_caches, &throw_on_cancel,
+        [&config, &slicing_params, &support_params, &support_layers, &bottom_contacts, &top_contacts, &intermediate_layers, &interface_layers, &base_interface_layers, &cooldown_areas, &lightning_infill_lines, &layer_caches, &throw_on_cancel, &skip_layers,
             &bbox_object, &angles, n_raft_layers, link_max_length_factor]
             (const tbb::blocked_range<size_t>& range) {
         // Indices of the 1st layer in their respective container at the support layer height.
@@ -2450,6 +2454,8 @@ void generate_support_toolpaths(
         {
             if (throw_on_cancel)
                 throw_on_cancel();
+            if (!skip_layers.empty() && skip_layers[support_layer_id])
+                continue;
             SupportLayer &support_layer = *support_layers[support_layer_id];
             LayerCache   &layer_cache   = layer_caches[support_layer_id];
             const float support_interface_angle = support_params.support_interface_angle(support_layer.interface_id(), config.support_interface_pattern);
@@ -2621,17 +2627,23 @@ void generate_support_toolpaths(
                 filler->spacing = interface_flow.spacing();
                 const double density = std::min(1., interface_flow.spacing() /
                     (config.support_interface_spacing.value + interface_flow.spacing()));
+                const auto &anchors = base_interface_layer.layer->anchor_polygons;
+                const auto &regions = base_interface_layer.polygons_to_extrude();
+                const bool separate = !anchors.empty() && density < 1.;
                 filler->link_max_length = coord_t(scale_(filler->spacing * link_max_length_factor / density));
-                fill_expolygons_generate_paths(
-                    // Destination
-                    base_interface_layer.extrusions,
-                    //base_layer_interface.extrusions,
-                    // Regions to fill
-                    union_safety_offset_ex(base_interface_layer.polygons_to_extrude()),
-                    // Filler and its parameters
-                    filler, float(density),
-                    // Extrusion parameters
-                    ExtrusionRole::erSupportTransition, interface_flow);
+                fill_expolygons_generate_paths(base_interface_layer.extrusions,
+                    separate ? union_safety_offset_ex(diff(regions, anchors)) : union_safety_offset_ex(regions),
+                    filler, float(density), ExtrusionRole::erSupportTransition, interface_flow);
+                if (separate) {
+                    // The configured spacing still applies to the rest of the transition.
+                    std::unique_ptr<Fill> dense(Fill::new_from_type(ipRectilinear));
+                    dense->set_bounding_box(bbox_object);
+                    dense->angle = support_interface_angle;
+                    dense->spacing = interface_flow.spacing();
+                    dense->link_max_length = coord_t(scale_(dense->spacing * link_max_length_factor));
+                    fill_expolygons_generate_paths(base_interface_layer.extrusions,
+                        union_safety_offset_ex(anchors), dense.get(), 1.f, ExtrusionRole::erSupportTransition, interface_flow);
+                }
             }
 
             // Base support or flange.

@@ -244,6 +244,10 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
     bool invalidated = false;
 
     for (const t_config_option_key &opt_key : opt_keys) {
+        if (opt_key == "is_infill_first" || opt_key == "filament_type" || opt_key == "filament_is_mixed" || opt_key == "print_in_clockwise")
+            for (PrintObject *object : m_objects)
+                if (object->config().support_anchor_small_islands && object->config().enable_support && is_auto(object->config().support_type))
+                    invalidated |= object->invalidate_step(posSupportMaterial);
         if (steps_gcode.find(opt_key) != steps_gcode.end()) {
             // These options only affect G-code export or they are just notes without influence on the generated G-code,
             // so there is nothing to invalidate.
@@ -4502,6 +4506,8 @@ std::string PrintStatistics::finalize_output_path(const std::string &path_in) co
 #define JSON_EXPOLYGON              "expolygon"
 #define JSON_ARC_FITTING            "arc_fitting"
 #define JSON_OBJECT_NAME            "name"
+#define JSON_OBJECT_ANCHORS         "support_anchor_small_islands"
+#define JSON_LAYER_ANCHOR_SEAMS     "support_island_anchors"
 #define JSON_IDENTIFY_ID          "identify_id"
 
 
@@ -5220,6 +5226,9 @@ void extract_layer(const json& layer_json, Layer& layer) {
         layer.lslices.push_back(std::move(polygon));
     }
 
+    if (layer_json.contains(JSON_LAYER_ANCHOR_SEAMS))
+        layer_json.at(JSON_LAYER_ANCHOR_SEAMS).get_to(layer.support_island_anchors);
+
     //slice_bboxes
     int sliced_bboxes_count = layer_json[JSON_LAYER_SLLICED_BBOXES].size();
     for (int bbox_index = 0; bbox_index < sliced_bboxes_count; bbox_index++)
@@ -5332,6 +5341,9 @@ int Print::export_cached_data(const std::string& directory, int& obj_cnt_exporte
         }
         layer_json[JSON_LAYER_SLICED_POLYGONS] = std::move(slice_polygons_json);
 
+        if (!layer->support_island_anchors.empty())
+            layer_json[JSON_LAYER_ANCHOR_SEAMS] = layer->support_island_anchors;
+
         //sliced_bbox
         for (const BoundingBox& slice_bbox : layer->lslices_bboxes) {
             json bbox_json = json::array();
@@ -5411,6 +5423,8 @@ int Print::export_cached_data(const std::string& directory, int& obj_cnt_exporte
             json root_json, layers_json = json::array(), support_layers_json = json::array(), first_layer_groups = json::array();
 
             root_json[JSON_OBJECT_NAME] = model_obj->name;
+            if (obj->config().support_anchor_small_islands)
+                root_json[JSON_OBJECT_ANCHORS] = true;
             root_json[JSON_IDENTIFY_ID] = identify_id;
 
             //export the layers
@@ -5680,6 +5694,10 @@ int Print::load_cached_data(const std::string& directory)
             //boost::nowide::ifstream ifs(file_name);
             //ifs >> root_json;
 
+            // Reject only this object before allocating any layers. Caches
+            // without anchor metadata remain valid for the default setting.
+            if (root_json.value(JSON_OBJECT_ANCHORS, false) != obj->config().support_anchor_small_islands.value)
+                continue;
             std::string name = root_json.at(JSON_OBJECT_NAME);
             int identify_id = root_json.at(JSON_IDENTIFY_ID);
             int layer_count = 0, support_layer_count = 0, firstlayer_group_count = 0;

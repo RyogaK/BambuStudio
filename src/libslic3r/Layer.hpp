@@ -169,6 +169,8 @@ public:
     coordf_t            bottom_z() const { return this->print_z - this->height; }
 
     // BBS
+    // First-wall locations with a verified, continuous support base through the interface.
+    Points                      support_island_anchors;
     mutable ExPolygons          sharp_tails;
     mutable ExPolygons          cantilevers;
     mutable std::vector<float>  sharp_tails_height;

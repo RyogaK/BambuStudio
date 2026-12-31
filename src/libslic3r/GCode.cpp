@@ -6577,17 +6577,26 @@ std::string GCode::extrude_loop(ExtrusionLoop loop, std::string description, dou
     // or randomize if requested
     Point last_pos = this->last_pos();
     bool  satisfy_scarf_seam_angle_threshold = false;
+    bool  anchored = false;
     if (!m_config.spiral_mode && description == "perimeter") {
         assert(m_layer != nullptr);
         bool is_outer_wall_first = m_config.wall_sequence == WallSequence::OuterInner;
-        m_seam_placer.place_seam(m_layer, loop, is_outer_wall_first, this->last_pos(), satisfy_scarf_seam_angle_threshold);
+        // Only the loop containing the chosen vertex overrides seam painting and scarf settings.
+        for (const Point &point : m_layer->support_island_anchors) {
+            if (loop.split_at_vertex(point)) {
+                anchored = true;
+                break;
+            }
+        }
+        if (!anchored)
+            m_seam_placer.place_seam(m_layer, loop, is_outer_wall_first, this->last_pos(), satisfy_scarf_seam_angle_threshold);
     } else
         loop.split_at(last_pos, false);
 
     // BBS: not apply on fist layer, too small E has stick issue with hotend plate
     bool override_filament_scarf_seam_setting = m_config.override_filament_scarf_seam_setting;
     int filament_scarf_type = override_filament_scarf_seam_setting ? int(m_config.seam_slope_type.value) : FILAMENT_CONFIG(filament_scarf_seam_type);
-    bool enable_seam_slope   = ((filament_scarf_type == int(SeamScarfType::External) && !is_hole) ||
+    bool enable_seam_slope   = !anchored && ((filament_scarf_type == int(SeamScarfType::External) && !is_hole) ||
                                     filament_scarf_type == int(SeamScarfType::All)) &&
                                     !m_config.spiral_mode &&
                                     (loop.role() == erExternalPerimeter ||
