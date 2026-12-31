@@ -55,7 +55,59 @@ TEST_CASE("Automatic supports anchor unsupported extrusion paths", "[SupportIsla
         box(19., 0., 1., 6.); // The neighboring overhang already rests on the model.
         box(0., 10., 20., 1.);
     }
+    bool tree = false;
+    bool check_tree_gap = false;
     bool expect_anchor = false;
+    SECTION("a hybrid tree meets the start with the inside edge of a hollow branch") {
+        tree = expect_anchor = true;
+        config.set_deserialize_strict({{"support_type", "tree(auto)"}, {"support_style", "tree_hybrid"}});
+    }
+    SECTION("a large tree diameter keeps the contact local") {
+        tree = expect_anchor = true;
+        config.set_deserialize_strict({{"support_type", "tree(auto)"}, {"support_style", "tree_hybrid"},
+                                       {"tree_support_tip_diameter", "5"}, {"tree_support_branch_diameter", "5"}});
+    }
+    SECTION("a hollow organic tip crosses a same-filament roof to reach the branch") {
+        tree = expect_anchor = true;
+        config.set_deserialize_strict({{"support_type", "tree(auto)"}, {"support_style", "tree_organic"},
+                                       {"support_top_z_distance", "0.2"}, {"support_interface_filament", "1"}});
+    }
+    SECTION("organic supports reach the start across a gap without an interface") {
+        tree = expect_anchor = true;
+        config.set_deserialize_strict({{"support_type", "tree(auto)"}, {"support_style", "tree_organic"},
+                                       {"support_top_z_distance", "0.2"}, {"support_interface_top_layers", "0"},
+                                       {"support_interface_filament", "1"}});
+    }
+    SECTION("a double-wall organic tree reaches a seam through a zero-gap interface") {
+        tree = expect_anchor = true;
+        config.set_deserialize_strict({{"support_type", "tree(auto)"}, {"support_style", "tree_organic"},
+                                       {"tree_support_wall_count", "2"}, {"tree_support_branch_diameter", "3"},
+                                       {"tree_support_branch_distance", "3"}, {"tree_support_tip_diameter", "1"}});
+    }
+    SECTION("a bare hybrid branch supports the seam even with no top gap") {
+        tree = expect_anchor = true;
+        config.set_deserialize_strict({{"support_type", "tree(auto)"}, {"support_style", "tree_hybrid"},
+                                       {"support_interface_top_layers", "0"}, {"support_interface_filament", "1"}});
+    }
+    SECTION("a sparse same-material roof does not preclude a tree contact") {
+        tree = expect_anchor = true;
+        config.set_deserialize_strict({{"support_type", "tree(auto)"}, {"support_style", "tree_hybrid"},
+                                       {"support_interface_spacing", "0.5"}, {"support_interface_filament", "1"}});
+    }
+    SECTION("a direct hybrid tip can share a layer with a two-layer virtual gap") {
+        tree = expect_anchor = check_tree_gap = true;
+        config.set_deserialize_strict({{"support_type", "tree(auto)"}, {"support_style", "tree_hybrid"},
+                                       {"support_top_z_distance", "0.4"}, {"independent_support_layer_height", "1"}});
+    }
+    SECTION("an automatic tree respects a blocker") {
+        tree = true;
+        config.set_deserialize_strict({{"support_type", "tree(auto)"}});
+        box(7., 4., 6., 4., ModelVolumeType::SUPPORT_BLOCKER);
+    }
+    SECTION("manual trees do not acquire automatic tips") {
+        tree = true;
+        config.set_deserialize_strict({{"support_type", "tree(manual)"}});
+    }
     size_t turns = 0;
     double turn_z = 6.2;
     auto add_taper = [&](float bottom) {
@@ -118,7 +170,120 @@ TEST_CASE("Automatic supports anchor unsupported extrusion paths", "[SupportIsla
         expect_anchor = true;
     }
 
+    bool multicolor = false;
+    bool change_material = false;
+    bool add_foreign_object = false;
+    auto add_second_object = [&]() {
+        ModelObject *other = model.add_object();
+        other->add_volume(make_cube(3., 3., 3.));
+        other->config.set_key_value("extruder", new ConfigOptionInt(2));
+        other->add_instance()->set_offset(Vec3d(50., 50., 0.));
+        other->ensure_on_bed();
+    };
+    SECTION("only one model material is eligible for direct contacts") {
+        tree = true;
+        config.set_deserialize_strict({{"support_type", "tree(auto)"}, {"support_style", "tree_organic"},
+                                       {"support_interface_filament", "0"}, {"support_top_z_distance", "0.2"}});
+        config.option<ConfigOptionBools>("filament_is_support")->get_at(1) = false;
+        SECTION("two colors of one material on the same object") {
+            multicolor = expect_anchor = true;
+            object->volumes[1]->config.set_key_value("extruder", new ConfigOptionInt(2));
+            config.option<ConfigOptionStrings>("filament_type")->values[1] = "PLA";
+            SECTION("the fixed base keeps its own color") { change_material = true; }
+            SECTION("automatic base") { config.set_deserialize_strict({{"support_filament", "0"}}); }
+            SECTION("normal support also accepts a different color") {
+                tree = false;
+                config.set_deserialize_strict({{"support_type", "normal(auto)"}, {"support_style", "default"}});
+            }
+            SECTION("two PETG colors also qualify") {
+                config.option<ConfigOptionStrings>("filament_type")->values[0] = "PETG";
+                config.option<ConfigOptionStrings>("filament_type")->values[1] = "PETG";
+            }
+            SECTION("a third filament is available for support") {
+                config.set_num_filaments(3);
+                config.set_key_value("filament_diameter", new ConfigOptionFloats{1.75, 1.75, 1.75});
+                config.set_key_value("filament_colour", new ConfigOptionStrings{"#EE0000", "#00EE00", "#0000EE"});
+                config.set_key_value("filament_map", new ConfigOptionInts{1, 1, 1});
+                config.set_key_value("filament_volume_map", new ConfigOptionInts{0, 0, 0});
+                config.set_key_value("flush_volumes_matrix", new ConfigOptionFloats{0., 200., 200., 200., 0., 200., 200., 200., 0.});
+                config.set_key_value("filament_type", new ConfigOptionStrings{"PLA", "PLA", "Support"});
+                config.set_key_value("filament_is_support", new ConfigOptionBools{false, false, true});
+                config.set_deserialize_strict({{"support_filament", "0"}, {"support_interface_filament", "3"},
+                                               {"support_top_z_distance", "0"}});
+                SECTION("a dedicated interface is allowed at zero gap") {
+                    REQUIRE(config.opt_bool("support_interface_not_for_body"));
+                }
+                SECTION("a virtual blend of two PLA colors is not an ordinary PLA base") {
+                    config.set_key_value("filament_type", new ConfigOptionStrings{"PLA", "PLA", "PLA"});
+                    config.set_key_value("filament_is_support", new ConfigOptionBools{false, false, false});
+                    config.set_key_value("filament_is_mixed", new ConfigOptionBools{false, false, true});
+                    config.set_key_value("filament_mixed_components", new ConfigOptionStrings{"", "", "1,2"});
+                    config.set_key_value("filament_mixed_sublayer_ratios", new ConfigOptionStrings{"", "", "0.5,0.5"});
+                    config.set_deserialize_strict({{"support_filament", "3"}, {"support_interface_filament", "0"},
+                                                   {"enable_mixed_color_sublayer", "1"}});
+                    expect_anchor = false;
+                }
+                SECTION("the interface filament is also available to the base") {
+                    config.set_deserialize_strict({{"support_interface_not_for_body", "0"}});
+                    expect_anchor = false;
+                }
+            }
+            SECTION("support-only PLA cannot stand in for ordinary PLA") {
+                config.option<ConfigOptionBools>("filament_is_support")->get_at(0) = true;
+                expect_anchor = false;
+            }
+            SECTION("a soluble base is excluded") {
+                config.set_key_value("filament_soluble", new ConfigOptionBools{true, false});
+                expect_anchor = false;
+            }
+        }
+        SECTION("a PETG region away from a PLA tip disables the whole mixed object") {
+            multicolor = true;
+            object->volumes[0]->config.set_key_value("extruder", new ConfigOptionInt(2));
+        }
+        SECTION("a mixed object leaves automatic supports unchanged") {
+            multicolor = true;
+            object->volumes[1]->config.set_key_value("extruder", new ConfigOptionInt(2));
+            config.set_deserialize_strict({{"support_filament", "0"}});
+        }
+        SECTION("a different fixed base material is excluded") {
+            config.set_deserialize_strict({{"support_filament", "2"}});
+        }
+        SECTION("height-based filament changes are checked against the model material") {
+            auto &custom = model.plates_custom_gcodes[model.curr_plate_index];
+            custom.mode = CustomGCode::MultiAsSingle;
+            custom.gcodes.push_back({5., CustomGCode::ToolChange, 2, "", ""});
+            SECTION("a change to PETG is excluded") { expect_anchor = false; }
+            SECTION("a change to another PLA color is allowed") {
+                config.option<ConfigOptionStrings>("filament_type")->values[1] = "PLA";
+                expect_anchor = true;
+            }
+        }
+        SECTION("a second object using a different color can share the automatic base") {
+            multicolor = expect_anchor = true;
+            config.option<ConfigOptionStrings>("filament_type")->values[1] = "PLA";
+            config.set_deserialize_strict({{"support_filament", "0"}});
+            add_second_object();
+        }
+        SECTION("a fixed matching base is independent of another object's material") {
+            multicolor = expect_anchor = true;
+            add_second_object();
+        }
+        SECTION("adding a PETG object invalidates the previously automatic PLA base") {
+            config.set_deserialize_strict({{"support_filament", "0"}});
+            add_foreign_object = expect_anchor = true;
+            SECTION("the second filament was unused") {
+                REQUIRE(config.opt_int("support_interface_filament") == 0);
+            }
+            SECTION("the second filament was previously only a dedicated interface") {
+                config.set_deserialize_strict({{"support_interface_filament", "2"}});
+            }
+        }
+    }
+
     object->add_instance();
+    if (tree)
+        object->instances.front()->set_offset(Vec3d(80., 80., 0.));
     object->ensure_on_bed();
     Print print;
     if (zigzag)
@@ -129,6 +294,8 @@ TEST_CASE("Automatic supports anchor unsupported extrusion paths", "[SupportIsla
     print.set_no_check_flag(true);
     print.process();
     PrintObject &part = *print.get_object(0);
+    if (multicolor)
+        REQUIRE(print.object_extruders().size() == 2);
     if (zigzag) {
         Layer *layer = part.layers().back();
         REQUIRE(layer->print_z == Approx(6.2));
@@ -168,6 +335,68 @@ TEST_CASE("Automatic supports anchor unsupported extrusion paths", "[SupportIsla
             const bool turn = turns && count >= 2;
             REQUIRE(layer->bottom_z() == Approx(turn ? turn_z : 6.));
             double z = layer->bottom_z();
+            if (tree) {
+                const SupportLayer *support = part.get_support_layer_at_printz(z, EPSILON);
+                REQUIRE(support != nullptr);
+                const auto paths = support->support_fills.flatten();
+                bool found = false;
+                for (const auto *path : paths.entities) {
+                    const Polyline line = path->as_polyline();
+                    if (line.points.empty() || (point - point.projection_onto(line)).cast<double>().norm() > scale_(0.12))
+                        continue;
+                    REQUIRE(path->role() == erSupportMaterial);
+                    const auto shell = union_ex(path->polygons_covered_by_width());
+                    REQUIRE(std::any_of(shell.begin(), shell.end(), [&](const ExPolygon &p) { return p.contains(point); }));
+                    if (dynamic_cast<const ExtrusionPath *>(path)) {
+                        // The native sheath leaves its usual opening at the seam.
+                        CHECK(line.first_point() != line.last_point());
+                        // A path can continue around neighboring branches.
+                        // Check the intended hollow center at this landing.
+                        IslandAnchors geometry;
+                        const SupportParameters params(part);
+                        geometry.prepare(part, params);
+                        IslandAnchorLayer sites;
+                        geometry.collect(*layer, params, {}, {}, sites);
+                        std::optional<Point> center;
+                        for (const auto &wall : sites.walls)
+                            for (const auto &candidate : wall.seams)
+                                if (candidate.seam == point)
+                                    center = candidate.center;
+                        REQUIRE(center.has_value());
+                        CHECK_FALSE(std::any_of(shell.begin(), shell.end(), [&](const auto &poly) { return poly.contains(*center); }));
+                        const auto island = std::find_if(layer->lslices.begin(), layer->lslices.end(),
+                                                         [&](const ExPolygon &p) { return p.contains(point); });
+                        REQUIRE(island != layer->lslices.end());
+                        CHECK_FALSE(island->contains(*center));
+                    }
+                    const auto *lower = part.get_support_layer_at_printz(support->bottom_z(), EPSILON);
+                    REQUIRE(lower != nullptr);
+                    const auto below = lower->support_fills.flatten();
+                    Polygons branches;
+                    for (const auto *other : below.entities)
+                        if (other->role() == erSupportMaterial)
+                            other->polygons_covered_by_width(branches, 0.f);
+                    CHECK(!intersection(shell, union_ex(branches)).empty());
+                    found = true;
+                }
+                REQUIRE(found);
+                if (check_tree_gap) {
+                    // The other overhang starts at the same Z. Its regular
+                    // support must end two layers below the direct tip.
+                    const Point other = get_extents(layer->lslices).max + Point::new_scale(-3., -3.);
+                    const Polygons middle{Polygon{other + Point::new_scale(-1., -1.), other + Point::new_scale(1., -1.),
+                                                   other + Point::new_scale(1., 1.), other + Point::new_scale(-1., 1.)}};
+                    double top = 0.;
+                    for (const auto *sl : part.support_layers()) {
+                        if (sl->print_z > z + EPSILON)
+                            break;
+                        if (!intersection(middle, sl->support_fills.polygons_covered_by_width()).empty())
+                            top = sl->print_z;
+                    }
+                    CHECK(top == Approx(z - 0.4).margin(EPSILON));
+                }
+                continue;
+            }
             for (int i = 0; i < (turn ? 4 : 3); ++i) {
                 bool covered = false;
                 for (const SupportLayer *support : part.support_layers()) {
@@ -189,6 +418,23 @@ TEST_CASE("Automatic supports anchor unsupported extrusion paths", "[SupportIsla
         }
     }
     REQUIRE(count == size_t(expect_anchor) + turns);
+    if (change_material || add_foreign_object) {
+        if (change_material)
+            config.option<ConfigOptionStrings>("filament_type")->values[1] = "PETG";
+        else
+            add_second_object();
+        print.apply(model, config);
+        print.process();
+        for (const Layer *layer : print.objects().front()->layers())
+            REQUIRE(layer->support_island_anchors.empty());
+        if (change_material) {
+            config.option<ConfigOptionStrings>("filament_type")->values[1] = "PLA";
+            print.apply(model, config);
+            print.process();
+            const auto &layers = print.objects().front()->layers();
+            REQUIRE(std::any_of(layers.begin(), layers.end(), [](const Layer *l) { return !l->support_island_anchors.empty(); }));
+        }
+    }
     if (expect_anchor) {
         config.set_deserialize_strict({{"support_anchor_small_islands", "0"}});
         print.apply(model, config);
@@ -239,6 +485,83 @@ TEST_CASE("A short rounded reversal needs one contact across several vertices", 
     SECTION("opposite turns in a short S bend do not add up") {
         path.points = {pt(-1., 0.), pt(0., 0.), pt(0., 0.1), pt(1., 0.1)};
         REQUIRE(IslandAnchorWall::from_path(path, false, width).points.size() == 2);
+    }
+}
+
+TEST_CASE("A small outer loop can start on the edge of a lower bead inside a larger slice", "[SupportIslandAnchor]")
+{
+    DynamicPrintConfig config = anchor_config();
+    config.set_deserialize_strict({{"enable_support", "1"}, {"support_type", "tree(auto)"}, {"support_style", "tree_hybrid"},
+                                   {"support_anchor_small_islands", "0"}, {"support_on_build_plate_only", "1"},
+                                   {"sparse_infill_density", "0%"}, {"top_shell_layers", "0"}, {"bottom_shell_layers", "0"},
+                                   {"layer_height", "0.2"}, {"initial_layer_print_height", "0.2"}});
+    bool partial = true;
+    double separation = 0.38;
+    bool short_loop = false;
+    bool tied = false;
+    SECTION("equally deep contacts start along the lower line") {
+        tied = true;
+        config.set_deserialize_strict({{"seam_gap", "0%"}});
+    }
+    SECTION("a lower loop consumed by seam clipping cannot carry the start") {
+        short_loop = true;
+        config.set_deserialize_strict({{"seam_gap", "15%"}});
+    }
+    SECTION("the lower line catches only the far vertex") {}
+    SECTION("normal support uses the same start") { config.set_deserialize_strict({{"support_type", "normal(auto)"}}); }
+    SECTION("the entire loop already rests on the model") { separation = 0.; partial = false; }
+    SECTION("no real contact means no seam override") { separation = 0.60; partial = false; }
+
+    Model model;
+    ModelObject *object = model.add_object();
+    object->add_volume(make_cube(6., 6., 2.));
+    object->add_instance()->set_offset(Vec3d(80., 80., 0.));
+    object->ensure_on_bed();
+    Print print;
+    print.auto_assign_extruders(object);
+    print.apply(model, config);
+    print.set_status_silent();
+    print.set_no_check_flag(true);
+    REQUIRE_NOTHROW(print.process());
+    Layer *upper = print.get_object(0)->layers().back();
+    Layer *lower = upper->lower_layer;
+    for (Layer *layer : {lower, upper}) {
+        auto *region = layer->get_region(0);
+        region->perimeters.clear();
+        region->fills.clear();
+        region->thin_fills.clear();
+    }
+    const auto center = get_extents(upper->lslices).center();
+    auto pt = [&](double x, double y) -> Point { return center + Point::new_scale(x, y); };
+    ExtrusionPath base(erExternalPerimeter, 0.08, 0.42f, 0.2f);
+    base.polyline.points = {pt(-1., -separation), pt(1., -separation)};
+    ExtrusionEntityCollection bottom;
+    bottom.append(base);
+    if (short_loop) {
+        ExtrusionPath speck = base;
+        speck.polyline.points = {pt(0., 0.18), pt(-0.009, 0.17), pt(0.009, 0.17), pt(0., 0.18)};
+        bottom.append(ExtrusionLoop(speck));
+    }
+    lower->get_region(0)->perimeters.append(bottom);
+    ExtrusionPath tip(erExternalPerimeter, 0.08, 0.42f, 0.2f);
+    tip.polyline.points = {pt(0., 0.18), pt(-0.09, 0.08), pt(0., 0.), pt(0.09, 0.08), pt(0., 0.18)};
+    if (tied)
+        tip.polyline.points = {pt(0., 0.14), pt(0., 0.), pt(0.14, 0.), pt(0.14, 0.14), pt(0., 0.14)};
+    ExtrusionEntityCollection top;
+    top.append(ExtrusionLoop(tip));
+    upper->get_region(0)->perimeters.append(top);
+    REQUIRE(upper->support_island_anchors.empty());
+    config.set_deserialize_strict({{"support_anchor_small_islands", "1"}});
+    print.apply(model, config);
+    REQUIRE_NOTHROW(print.process());
+    REQUIRE(upper->support_island_anchors.size() == size_t(partial));
+    if (partial)
+        REQUIRE(upper->support_island_anchors.front() == pt(0., 0.));
+    if (short_loop) {
+        config.set_deserialize_strict({{"seam_gap", "0%"}});
+        print.apply(model, config);
+        print.process();
+        REQUIRE(upper->support_island_anchors.empty());
     }
 }
 
@@ -298,5 +621,173 @@ TEST_CASE("An island starts on a continuous run of support", "[SupportIslandAnch
     }
     SECTION("no start without contact") {
         REQUIRE_FALSE(wall.supported_seam({}, gap).has_value());
+    }
+}
+
+TEST_CASE("A loop consumed by the seam gap cannot block the next island", "[SupportIslandAnchor]")
+{
+    DynamicPrintConfig config = anchor_config();
+    config.set_deserialize_strict({{"support_type", "tree(auto)"}, {"support_style", "tree_hybrid"},
+                                    {"support_anchor_small_islands", "0"}, {"seam_gap", "15%"}});
+    bool printed = false;
+    bool open = false;
+    bool mixed = false;
+    SECTION("a clipped loop allows a tree to reach the first printed wall") {}
+    SECTION("a real line in the same island preserves the obstacle") { printed = mixed = true; }
+    SECTION("a scarf seam may keep a very short loop") {
+        config.set_deserialize_strict({{"override_filament_scarf_seam_setting", "1"}, {"seam_slope_type", "external"}});
+        printed = true;
+    }
+    SECTION("a normal support also sees the first printed wall") {
+        config.set_deserialize_strict({{"support_type", "normal(auto)"}, {"support_style", "default"}});
+    }
+    SECTION("a zero gap preserves the original obstacle") {
+        config.set_deserialize_strict({{"seam_gap", "0%"}});
+        printed = true;
+    }
+    SECTION("a short open extrusion remains an obstacle") { printed = open = true; }
+
+    Model model;
+    ModelObject *object = model.add_object();
+    auto box = [&](double x, double z, double size, double height) {
+        auto mesh = make_cube(size, size, height);
+        mesh.translate(float(x), 0.f, float(z));
+        object->add_volume(std::move(mesh));
+    };
+    box(0., 0., 5., 5.);
+    box(10., 4., 1.6, 1.);
+    box(10.5, 3.8, 0.6, 0.2);
+    object->add_instance()->set_offset(Vec3d(80., 80., 0.));
+    object->ensure_on_bed();
+    Print print;
+    print.auto_assign_extruders(object);
+    print.apply(model, config);
+    print.set_status_silent();
+    print.set_no_check_flag(true);
+    print.process();
+    PrintObject &part = *print.get_object(0);
+    Layer *lower = part.get_layer(19);
+    Layer *upper = lower->upper_layer;
+    REQUIRE(lower->print_z == Approx(4.));
+    const auto &islands = lower->lslices;
+    REQUIRE(islands.size() == 2);
+    const auto &tiny = islands[islands.front().area() < islands.back().area() ? 0 : 1];
+    const Point center = get_extents(tiny).center();
+    auto pt = [&](double x, double y) -> Point { return center + Point::new_scale(x, y); };
+    auto *region = lower->get_region(0);
+    region->perimeters.clear();
+    region->fills.clear();
+    region->thin_fills.clear();
+    ExtrusionPath path(erExternalPerimeter, 0.08, 0.42f, 0.2f);
+    path.polyline.points = {pt(0., 0.), pt(0.015, 0.), pt(0., 0.015)};
+    ExtrusionEntityCollection group;
+    if (open)
+        group.append(path);
+    else {
+        path.polyline.points.push_back(pt(0., 0.));
+        group.append(ExtrusionLoop(path));
+        if (mixed) {
+            path.polyline.points = {pt(-0.08, 0.), pt(0.08, 0.)};
+            group.append(path);
+        }
+    }
+    region->perimeters.append(group);
+
+    config.set_deserialize_strict({{"support_anchor_small_islands", "1"}});
+    print.apply(model, config);
+    print.process();
+    IslandAnchors anchors;
+    SupportParameters params(part);
+    anchors.prepare(part, params);
+    const auto &obstacles = anchors.slices(*lower);
+    CHECK(std::any_of(obstacles.begin(), obstacles.end(), [&](const ExPolygon &poly) { return poly.contains(center); }) == printed);
+    CHECK(tiny.contains(center));
+    IslandAnchorLayer sites;
+    anchors.collect(*upper, params, {}, {}, sites);
+    const bool has_seam = std::any_of(sites.walls.begin(), sites.walls.end(), [](const IslandAnchorWall &wall) { return !wall.seams.empty(); });
+    CHECK(has_seam == !printed);
+    if (!printed && is_tree(part.config().support_type)) {
+        REQUIRE_FALSE(upper->support_island_anchors.empty());
+        const auto *support = part.get_support_layer_at_printz(lower->print_z, EPSILON);
+        REQUIRE(support != nullptr);
+        const auto base = union_ex(support->support_fills.polygons_covered_by_width());
+        const Point seam = upper->support_island_anchors.front();
+        REQUIRE(std::any_of(base.begin(), base.end(), [&](const ExPolygon &poly) { return poly.contains(seam); }));
+    }
+}
+
+TEST_CASE("A tree reaches an open start from an unobstructed direction", "[SupportIslandAnchor]")
+{
+    DynamicPrintConfig config = anchor_config();
+    config.set_deserialize_strict({{"support_type", "tree(auto)"}, {"support_style", "tree_hybrid"},
+                                   {"support_anchor_small_islands", "0"}, {"support_line_width", "0.42"},
+                                   {"tree_support_tip_diameter", "0.8"}, {"support_top_z_distance", "0.2"},
+                                   {"support_interface_top_layers", "0"}, {"support_interface_filament", "1"}});
+    bool blocked = false;
+    bool side_wall = false;
+    config.set_deserialize_strict({{"support_object_xy_distance", "0.35"}});
+    SECTION("an organic tip also uses the opening") {
+        config.set_deserialize_strict({{"support_style", "tree_organic"}});
+    }
+    SECTION("an adjacent model leaves a narrow opening after XY clearance") {
+        side_wall = true;
+    }
+    SECTION("the entire sector is inside the adjacent model clearance") {
+        side_wall = blocked = true;
+    }
+    SECTION("the only opening lies between the usual directions") {}
+    SECTION("a blocker across the opening is respected") { blocked = true; }
+
+    Model model;
+    ModelObject *object = model.add_object();
+    object->add_volume(make_cube(6., 6., 6.2));
+    auto wall = make_cube(6., 6., 0.2);
+    wall.translate(14.f, 0.f, 6.f);
+    object->add_volume(std::move(wall));
+    auto mask = make_cube((blocked ? 1.6 : 1.29) - (side_wall ? 0.35 : 0.), 6., 6.2);
+    mask.translate(12.f, 0.f, 0.f);
+    object->add_volume(std::move(mask), side_wall ? ModelVolumeType::MODEL_PART : ModelVolumeType::SUPPORT_BLOCKER);
+    object->add_instance()->set_offset(Vec3d(80., 80., 0.));
+    object->ensure_on_bed();
+    Print print;
+    print.auto_assign_extruders(object);
+    print.apply(model, config);
+    print.set_status_silent();
+    print.set_no_check_flag(true);
+    print.process();
+    PrintObject &part = *print.get_object(0);
+    Layer *layer = part.layers().back();
+    const Point start = get_extents(layer->lslices).max + Point::new_scale(-5.75, -3.);
+    ExtrusionPath path(erExternalPerimeter, 0.08, 0.42f, 0.2f);
+    path.polyline.points = {start, start + Point::new_scale(3., 0.)};
+    ExtrusionEntityCollection group;
+    group.append(path);
+    auto *region = layer->get_region(0);
+    region->perimeters.clear();
+    region->perimeters.append(group);
+    region->fills.clear();
+    region->thin_fills.clear();
+
+    config.set_deserialize_strict({{"support_anchor_small_islands", "1"}});
+    print.apply(model, config);
+    print.process();
+    const auto *support = part.get_support_layer_at_printz(layer->bottom_z(), EPSILON);
+    if (!support) {
+        REQUIRE(blocked);
+        return;
+    }
+    const auto tips = union_ex(support->support_fills.polygons_covered_by_width());
+    auto hit = std::find_if(tips.begin(), tips.end(), [&](const ExPolygon &tip) { return tip.contains(start); });
+    REQUIRE((hit != tips.end()) == !blocked);
+    if (!blocked) {
+        if (side_wall)
+            CHECK(intersection_ex(*hit, offset(layer->lower_layer->lslices, scale_(0.35))).empty());
+        else {
+            const auto masks = part.slice_support_blockers();
+            CHECK(intersection_ex(*hit, masks.at(layer->id())).empty());
+        }
+        const auto *below = part.get_support_layer_at_printz(support->bottom_z(), EPSILON);
+        REQUIRE(below != nullptr);
+        CHECK_FALSE(intersection_ex(*hit, below->support_fills.polygons_covered_by_width()).empty());
     }
 }

@@ -135,6 +135,7 @@ struct SupportElementStateBits {
 
 struct SupportElementState : public SupportElementStateBits
 {
+    coord_t direct_tip_radius = 0;
     int type = 0;
     coordf_t radius = 0;
     float print_z = 0;
@@ -235,6 +236,8 @@ struct SupportElementState : public SupportElementStateBits
  */
 [[nodiscard]] inline coord_t support_element_radius(const TreeSupportSettings &settings, const SupportElementState &elem)
 { 
+    if (elem.distance_to_top == 0 && elem.direct_tip_radius > 0)
+        return elem.direct_tip_radius;
     return settings.getRadius(getEffectiveDTT(settings, elem), elem.elephant_foot_increases);
 }
 
@@ -311,7 +314,7 @@ indexed_triangle_set draw_branches(PrintObject& print_object, const TreeModelVol
 
 void slice_branches(PrintObject& print_object, const TreeModelVolumes& volumes, const TreeSupportSettings& config, const std::vector<Polygons>& overhangs, std::vector<SupportElements>& move_bounds, const indexed_triangle_set& cummulative_mesh, SupportGeneratorLayersPtr& bottom_contacts, SupportGeneratorLayersPtr& top_contacts, SupportGeneratorLayersPtr& intermediate_layers, SupportGeneratorLayerStorage& layer_storage, std::function<void()> throw_on_cancel);
 
-void generate_initial_areas(const PrintObject& print_object, const TreeModelVolumes& volumes, const TreeSupportSettings& config, const std::vector<Polygons>& overhangs, std::vector<SupportElements>& move_bounds, InterfacePlacer& interface_placer, std::function<void()> throw_on_cancel);
+void generate_initial_areas(const PrintObject& print_object, const TreeModelVolumes& volumes, const TreeSupportSettings& config, const std::vector<Polygons>& overhangs, std::vector<SupportElements>& move_bounds, InterfacePlacer& interface_placer, std::function<void()> throw_on_cancel, const std::vector<Polygons>& contacts = {});
 
 // Organic specific: Smooth branches and produce one cummulative mesh to be sliced.
 void organic_draw_branches(

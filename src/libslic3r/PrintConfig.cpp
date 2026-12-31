@@ -6608,7 +6608,7 @@ void PrintConfigDef::init_fff_params()
     def = this->add("support_anchor_small_islands", coBool);
     def->label = L("Anchor unsupported paths");
     def->category = L("Support");
-    def->tooltip = L("Check islands, open path ends and tight turns on every layer with automatic normal support. "
+    def->tooltip = L("Check islands, open path ends and tight turns on every layer with automatic normal or tree support. "
                      "Small support tips touch the model directly, overriding the top Z distance only at those points. "
                      "Multiple colors of one material type are supported. Use a matching support base or automatic selection with one material type. "
                      "Anchored walls start on a tip even if a seam is painted. Scarf seams are skipped on these walls. "

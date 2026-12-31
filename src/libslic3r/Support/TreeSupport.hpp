@@ -13,6 +13,7 @@
 #include "../SupportMergePlan.hpp"
 #include "../Fill/Lightning/Generator.hpp"
 #include "TreeModelVolumes.hpp"
+#include "SupportAnchors.hpp"
 #include "TreeSupport3D.hpp"
 
 #ifndef SQ
@@ -132,6 +133,7 @@ struct SupportNode
     mutable double radius          = 0.0;
     mutable double max_move_dist   = 0.0;
     TreeNodeType   type            = eCircle;
+    bool           direct_contact  = false;
     bool           is_corner       = false;
     bool           is_processed    = false;
     bool           need_extra_wall = false;
@@ -245,7 +247,7 @@ public:
      * \param radius_sample_resolution Sample size used to round requested node radii.
      * \param collision_resolution
      */
-    TreeSupportData(const PrintObject& object, coordf_t radius_sample_resolution, coordf_t collision_resolution);
+    TreeSupportData(const PrintObject& object, coordf_t radius_sample_resolution, coordf_t collision_resolution, const IslandAnchors *anchors = nullptr);
     ~TreeSupportData() {
         clear_nodes();
     }
@@ -421,6 +423,9 @@ public:
     void generate();
 
     void detect_overhangs(bool check_support_necessity = false);
+
+    const IslandAnchors &anchor_geometry() const { return m_anchors; }
+    const std::vector<Polygons> &anchor_contacts() const { return m_anchor_contacts; }
 
     SupportNode* create_node(const Point  position,
         const int    distance_to_top,
@@ -629,6 +634,12 @@ private:
      * \return For each layer, a list of points where the tree should connect
      * with the model.
      */
+    IslandAnchors m_anchors;
+    IslandAnchorLayers m_anchor_sites;
+    std::vector<Polygons> m_anchor_contacts;
+    void prepare_anchors();
+    void finish_anchors();
+
     void generate_contact_points();
 
     /*!
