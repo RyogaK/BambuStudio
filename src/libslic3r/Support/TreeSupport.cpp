@@ -4238,6 +4238,7 @@ void TreeSupport::draw_circles()
         ExPolygons cooldown_area;
         // Sorted by width, widest first.
         std::vector<WidenedArea> widened_areas;
+        Points direct_branch_centers;
     };
     std::vector<LayerDrawData> layer_draw_data(m_ts_data->layer_heights.size());
 
@@ -4321,6 +4322,7 @@ void TreeSupport::draw_circles()
                 };
                 // 渐变节点已按自身间距裁剪过，收尾时不能再按完整 XY 间距削掉。
                 ExPolygons relaxed_base_areas;
+                LayerDrawData &data = layer_draw_data[layer_nr];
                 ExPolygons direct_tips;
                 // A folded interface is one extrusion over the slab span as well. Its areas come from the overhang
                 // and skip the node collision, so the span has to be cleared when the roof segments are joined.
@@ -4348,10 +4350,15 @@ void TreeSupport::draw_circles()
                     if (direct) {
                         const auto disk = tree_support_node_disk(node, branch_circle, branch_radius, branch_radius_scaled, SQUARE_SUPPORT);
                         if (node.direct_contact) {
-                            area = avoid_object_remove_extra_small_parts(disk, offset_ex(m_ts_data->m_layer_outlines[obj_layer_nr], scale_(m_ts_data->m_xy_distance)));
+                            coordf_t gap = m_ts_data->m_xy_distance;
+                            if (obj_layer_nr == 0)
+                                gap = std::max<coordf_t>(gap, config.support_object_first_layer_gap.value);
+                            area = avoid_object_remove_extra_small_parts(disk, offset_ex(m_ts_data->m_layer_outlines[obj_layer_nr], scale_(gap)));
                             append(relaxed_base_areas, area);
                         } else
                             area = avoid_object_remove_extra_small_parts(disk, get_draw_collision(node, false));
+                        if (!area.empty())
+                            data.direct_branch_centers.push_back(node.position);
                         append(direct_tips, area);
                     } else if (node.type == ePolygon || (node.distance_to_top<0 && !node.is_sharp_tail)) {
                     //    if (node.overhang.contour.size() > 100 || node.overhang.holes.size()>1)
@@ -4402,7 +4409,14 @@ void TreeSupport::draw_circles()
                             for (const auto &expoly : area)
                                 brim_width = std::max(brim_width, expoly.map_moment_to_expansion(m_object_config->support_speed.values[0], node.dist_mm_to_top));
                         }
-                        area = safe_offset_inc(area, scale_(brim_width), get_node_collision(node, false), scale_(MIN_BRANCH_RADIUS * 0.5), 0, 1);
+                        // A tip on the bed already clears the first object layer. Keep its
+                        // footprint under the wall above, but let the brim respect the top gap.
+                        const auto &collision = get_node_collision(node, false);
+                        ExPolygons brim_collision;
+                        if (node.direct_contact)
+                            brim_collision = diff_ex(collision, area);
+                        area = safe_offset_inc(area, scale_(brim_width), node.direct_contact ? brim_collision : collision,
+                                               scale_(MIN_BRANCH_RADIUS * 0.5), 0, 1);
                     }
                     if (direct) {
                         append(base_areas, area);
@@ -4468,7 +4482,6 @@ void TreeSupport::draw_circles()
                     roof_1st_layer = diff_ex(roof_1st_layer, direct_tips);
                 }
 
-                LayerDrawData &data         = layer_draw_data[layer_nr];
                 data.obj_layer_nr           = obj_layer_nr;
                 data.max_layers_above_base  = max_layers_above_base;
                 data.max_layers_above_roof  = max_layers_above_roof;
@@ -4642,6 +4655,11 @@ void TreeSupport::draw_circles()
                                                            const auto bbox_size = get_extents(hole).size();
                                                            if (bbox_size[0] >= scale_(2) || bbox_size[1] >= scale_(2))
                                                                return false;
+                                                           // A roof can surround the same branch on several layers.
+                                                           if (area_group.type == SupportLayer::RoofType || area_group.type == SupportLayer::Roof1stLayer)
+                                                               for (const Point &center : data.direct_branch_centers)
+                                                                   if (hole.contains(center))
+                                                                       return false;
                                                            // A small opening beside a direct contact is intentional:
                                                            // filling it would erase the wall supporting the seam.
                                                            const size_t above_id = obj_layer_nr + 1;
