@@ -456,7 +456,7 @@ private:
 
         struct Island
         {
-            bool floating = false;
+            std::optional<bool> floating;
             struct Region {
             	// Non-owned references to LayerRegion::perimeters::entities
             	// std::vector<const ExtrusionEntity*> would be better here, but there is no way in C++ to convert from std::vector<T*> std::vector<const T*> without copying.
@@ -600,7 +600,7 @@ private:
     // Current layer processed. In sequential printing mode, only a single copy will be printed.
     // In non-sequential mode, all its copies will be printed.
     const Layer*                        m_layer;
-    bool                                m_floating_island = false;
+    std::optional<bool>                 m_floating_island = false;
     // m_layer is an object layer and it is being printed over raft surface.
     bool                                m_object_layer_over_raft;
     //double                              m_volumetric_speed;

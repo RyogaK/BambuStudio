@@ -5423,7 +5423,8 @@ GCode::LayerResult GCode::process_layer(
                                     // extrusions->first_point fits inside ith slice
                                     point_inside_surface(island_idx, extrusions->first_point())) {
                                     if (islands[island_idx].by_region.empty()) {
-                                        islands[island_idx].floating = island_idx < layer.floating_islands.size() && layer.floating_islands[island_idx];
+                                        if (island_idx < layer.floating_islands.size())
+                                            islands[island_idx].floating = layer.floating_islands[island_idx];
                                         islands[island_idx].by_region.assign(print.num_print_regions(), ObjectByExtruder::Island::Region());
                                     }
                                     islands[island_idx].by_region[region.print_region_id()].append(entity_type, extrusions, entity_overrides);
@@ -6571,14 +6572,25 @@ double GCode::get_path_speed(const ExtrusionPath &path)
 
 namespace {
 
-AnchoredStart anchored_start(const FullPrintConfig &config, const Layer *layer, bool floating, bool anchored)
+AnchoredStart anchored_start(const FullPrintConfig &config, const Layer *layer, std::optional<bool> floating,
+                             const ExtrusionEntity &entity, bool anchored)
 {
     if (!config.support_anchor_small_islands || (!config.support_anchor_limit_speed && !config.support_anchor_limit_acceleration) ||
         !layer || !layer->lower_layer)
         return {false, false, nullptr};
+    // A thin wall can start outside its slice. The unassigned print group
+    // can contain several islands, so resolve motion per extrusion there.
+    if (!floating.has_value() && !layer->floating_islands.empty()) {
+        const Polyline line = entity.as_polyline();
+        const BoundingBox box = line.bounding_box();
+        for (size_t i = 0; i < layer->lslices.size() && i < layer->floating_islands.size(); ++i)
+            if (layer->floating_islands[i] && box.overlap(layer->lslices_bboxes[i]) &&
+                !intersection_pl(line, layer->lslices[i]).empty())
+                return {true, false, nullptr};
+    }
     if (layer->anchor_lower_slices)
-        return {floating, anchored, layer->anchor_lower_slices.get()};
-    return {floating, anchored, &layer->lower_layer->lslices, &layer->lower_layer->lslices_bboxes};
+        return {floating.value_or(false), anchored, layer->anchor_lower_slices.get()};
+    return {floating.value_or(false), anchored, &layer->lower_layer->lslices, &layer->lower_layer->lslices_bboxes};
 }
 
 bool anchored_endpoint(const Layer *layer, const ExtrusionPath &path)
@@ -6654,7 +6666,7 @@ std::string GCode::extrude_loop(ExtrusionLoop loop, std::string description, dou
     if (paths.empty()) return "";
 
     const double loop_length = loop.length();
-    auto start = anchored_start(m_config, m_layer, m_floating_island, anchored);
+    auto start = anchored_start(m_config, m_layer, m_floating_island, loop, anchored);
     double small_peri_speed=-1;
     // apply the small perimeter speed
     if (loop_length <= SMALL_PERIMETER_LENGTH(NOZZLE_CONFIG(small_perimeter_threshold)))
@@ -6830,7 +6842,7 @@ std::string GCode::extrude_multi_path(ExtrusionMultiPath multipath, std::string 
     if (multipath.paths.empty())
         return gcode;
     const auto &first = multipath.paths.front();
-    auto start = anchored_start(m_config, m_layer, m_floating_island, anchored_endpoint(m_layer, first));
+    auto start = anchored_start(m_config, m_layer, m_floating_island, multipath, anchored_endpoint(m_layer, first));
     for (const ExtrusionPath &path : multipath.paths)
         gcode += this->_extrude(path, description, speed, false, &start);
 
@@ -6874,7 +6886,7 @@ std::string GCode::extrude_path(ExtrusionPath path, std::string description, dou
 {
 //    description += ExtrusionEntity::role_to_string(path.role());
     bool flag = path.get_customize_flag() == CustomizeFlag::cfFloatingVerticalShell;
-    auto start = anchored_start(m_config, m_layer, m_floating_island, anchored_endpoint(m_layer, path));
+    auto start = anchored_start(m_config, m_layer, m_floating_island, path, anchored_endpoint(m_layer, path));
     std::string gcode = this->_extrude(path, description, speed, flag, &start);
     if (m_wipe.enable && FILAMENT_CONFIG(wipe)) {
         m_wipe.path = path.polyline;
