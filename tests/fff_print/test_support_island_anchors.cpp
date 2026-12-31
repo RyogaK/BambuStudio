@@ -958,6 +958,21 @@ TEST_CASE("Cached support contacts reproduce model starts and motion", "[Support
     Print fresh;
     prepare(fresh);
     fresh.process();
+
+    // Thin walls can start outside the slice. Both walls then share the
+    // unassigned print group, but only the one on the new island is limited.
+    Layer *first = fresh.get_object(0)->get_layer_at_printz(3.2, EPSILON);
+    REQUIRE(first != nullptr);
+    REQUIRE(first->lslices.size() == 2);
+    for (const ExPolygon &slice : first->lslices) {
+        const BoundingBox box = get_extents(slice);
+        const Point edge(box.min.x(), box.center().y());
+        ExtrusionPath wall(erExternalPerimeter, 0.06, 0.32f, 0.2f);
+        wall.polyline.points = {edge - Point::new_scale(0.02, 0.), edge + Point::new_scale(1., 0.)};
+        ExtrusionEntityCollection group;
+        group.append(wall);
+        first->get_region(0)->perimeters.append(group);
+    }
     int count = 0;
     REQUIRE(fresh.export_cached_data(dir.path.string(), count) == 0);
     REQUIRE(count == 1);
@@ -992,8 +1007,10 @@ TEST_CASE("Cached support contacts reproduce model starts and motion", "[Support
                     CHECK(move.feedrate <= 5.f + EPSILON);
                     wall |= is_perimeter(move.extrusion_role);
                     fill |= is_infill(move.extrusion_role);
-                } else
-                    neighbor |= move.feedrate > 5.f;
+                } else if (is_perimeter(move.extrusion_role)) {
+                    CHECK(move.feedrate > 5.f);
+                    neighbor = true;
+                }
             } else if (right && std::abs(move.position.z() - 3.4f) < EPSILON)
                 next_layer |= move.feedrate > 5.f;
         }
