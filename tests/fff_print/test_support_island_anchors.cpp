@@ -113,6 +113,17 @@ TEST_CASE("Automatic supports anchor unsupported extrusion paths", "[SupportIsla
         expect_anchor = true;
     }
     SECTION("respect an ironed interface") { config.set_deserialize_strict({{"enable_support_ironing", "1"}}); expect_anchor = true; }
+    SECTION("painting distinguishes model filaments from an interface-only slot") {
+        config.set_deserialize_strict({{"support_filament", "0"}});
+        SECTION("the interface filament is unused on the model") {
+            object->volumes.front()->mmu_segmentation_facets.set_triangle_from_string(0, "4");
+            expect_anchor = true;
+        }
+        SECTION("the interface filament also paints the model") {
+            object->volumes.front()->mmu_segmentation_facets.set_triangle_from_string(0, "8");
+        }
+        REQUIRE(object->is_mm_painted());
+    }
     SECTION("the automatic base is unambiguous for one model filament") {
         config.set_deserialize_strict({{"support_filament", "0"}});
         expect_anchor = true;

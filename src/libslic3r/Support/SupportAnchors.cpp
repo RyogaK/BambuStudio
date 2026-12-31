@@ -28,8 +28,20 @@ bool can_anchor_islands(const PrintObject &object)
     for (const PrintObject *part : print.objects()) {
         if (part != &object && cfg.support_filament != 0)
             continue;
-        for (const PrintRegion &region : part->all_regions())
+        if (part->get_shared_object())
+            continue;
+        // MMU painting reserves a region for every filament, including
+        // interface-only slots. Check which regions the sliced model uses.
+        const auto layers = part->layers();
+        const bool painted = !layers.empty() && part->is_mm_painted();
+        for (const PrintRegion &region : part->all_regions()) {
+            if (painted && std::none_of(layers.begin(), layers.end(), [&](const Layer *layer) {
+                    const LayerRegion *lr = layer->get_region(region.print_object_region_id());
+                    return !lr->slices.empty() || lr->has_extrusions();
+                }))
+                continue;
             PrintRegion::collect_object_printing_extruders(config, region.config(), has_brim, filaments);
+        }
     }
     if (filaments.empty())
         return false;
