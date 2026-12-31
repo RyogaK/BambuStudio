@@ -777,6 +777,51 @@ TEST_CASE("A hybrid tree can anchor a second-layer wall on the build plate", "[S
     REQUIRE(std::any_of(base.begin(), base.end(), [&](const ExPolygon &area) { return area.contains(seam); }));
 }
 
+TEST_CASE("A hybrid branch keeps its opening through every interface layer", "[SupportIslandAnchor]")
+{
+    DynamicPrintConfig config = anchor_config();
+    config.set_deserialize_strict({{"support_type", "tree(auto)"}, {"support_style", "tree_hybrid"},
+                                   {"support_interface_top_layers", "3"}, {"independent_support_layer_height", "0"},
+                                   {"support_remove_small_overhang", "0"}});
+    Model model;
+    ModelObject *object = model.add_object();
+    object->add_volume(make_cube(6., 6., 9.));
+    // The first wall starts one layer below a wider overhang. Its branch
+    // passes through the surrounding overhang's dense interface.
+    TriangleMesh step = make_cube(2., 2., 0.2);
+    step.translate(12.f, 0.f, 6.f);
+    object->add_volume(std::move(step));
+    TriangleMesh top = make_cube(10., 10., 3.);
+    top.translate(8.f, -4.f, 6.2f);
+    object->add_volume(std::move(top));
+    object->add_instance()->set_offset(Vec3d(80., 80., 0.));
+    object->ensure_on_bed();
+    Print print;
+    print.auto_assign_extruders(object);
+    print.apply(model, config);
+    print.set_status_silent();
+    print.set_no_check_flag(true);
+    print.process();
+    const PrintObject &part = *print.get_object(0);
+    for (double z : {6., 5.8, 5.6}) {
+        CAPTURE(z);
+        const SupportLayer *support = part.get_support_layer_at_printz(z, EPSILON);
+        REQUIRE(support != nullptr);
+        Polylines branches;
+        Polygons roof;
+        const auto paths = support->support_fills.flatten();
+        for (const auto *path : paths.entities) {
+            if (path->role() == erSupportMaterial)
+                path->collect_polylines(branches);
+            else if (path->role() == erSupportMaterialInterface)
+                path->polygons_covered_by_width(roof, 0.f);
+        }
+        REQUIRE_FALSE(branches.empty());
+        REQUIRE_FALSE(roof.empty());
+        CHECK(intersection_pl(branches, union_ex(roof)).empty());
+    }
+}
+
 TEST_CASE("A tree reaches an open start from an unobstructed direction", "[SupportIslandAnchor]")
 {
     DynamicPrintConfig config = anchor_config();
