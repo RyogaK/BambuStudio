@@ -498,6 +498,10 @@ TEST_CASE("A post inside a loop need not touch its first wall", "[SupportIslandA
         post_size = 3.6f;
         config.set_deserialize_strict({{"support_type", "tree(auto)"}, {"support_style", "tree_slim"},
                                        {"support_threshold_angle", "5"}});
+        SECTION("a dedicated interface") {}
+        SECTION("a dense same-material interface without a roof here") {
+            config.set_deserialize_strict({{"support_interface_filament", "1"}});
+        }
     }
     SECTION("a hollow tree tip can reach an inset first wall") {
         config.set_deserialize_strict({{"support_type", "tree(auto)"}, {"support_style", "tree_slim"}, {"wall_loops", "3"},
