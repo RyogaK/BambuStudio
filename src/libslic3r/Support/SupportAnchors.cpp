@@ -388,7 +388,9 @@ void IslandAnchors::prepare(const PrintObject &object, const SupportParameters &
                         if (box.contains(turn))
                             probes.push_back(disk(turn, (max_rim_radius + 0.5) * width + scale_(params.gap_xy)));
                     // Keep holes and sparse interiors intact outside the tip.
-                    const Polygons empty = diff(union_(probes), offset(nearby, float(2. * width)));
+                    // The clearance around an open path includes both endpoints.
+                    const auto occupied = offset(nearby, float(2. * width), ClipperLib::jtRound, scale_(0.001), ClipperLib::etOpenRound);
+                    const Polygons empty = diff(union_(probes), occupied);
                     if (!intersection(ExPolygons{island}, empty).empty()) {
                         if (!printed)
                             printed = std::make_shared<ExPolygons>(layer->lslices.begin(), layer->lslices.begin() + i);
