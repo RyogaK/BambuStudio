@@ -4,6 +4,7 @@
 #include "../Algorithm/LineSegmentation/LineSegmentation.hpp"
 #include "../ClipperUtils.hpp"
 #include "../ExtrusionLoopSimplify.hpp"
+#include "../FilamentMixer.hpp"
 #include "../Layer.hpp"
 #include "../Print.hpp"
 
@@ -47,6 +48,17 @@ bool can_anchor_islands(const PrintObject &object)
             PrintRegion::collect_object_printing_extruders(config, region.config(), has_brim, filaments);
         }
     }
+
+    const auto changes = print.model().get_curr_plate_custom_gcodes();
+    if (changes.mode == CustomGCode::MultiAsSingle)
+        for (const auto &change : CustomGCode::custom_tool_changes_up_to(
+                 changes, config.filament_diameter.size(), object.slicing_parameters().object_print_z_max))
+            if (change.second)
+                filaments.push_back(change.second - 1);
+
+    // Model regions name virtual slots. Direct contact depends on the materials actually extruded.
+    if (has_any_mixed_filament(config.filament_is_mixed.values))
+        filaments = expand_mixed_filaments(filaments, config.filament_is_mixed.values, config.filament_mixed_components.values);
     if (filaments.empty())
         return false;
 
@@ -61,13 +73,6 @@ bool can_anchor_islands(const PrintObject &object)
     };
     if (!std::all_of(filaments.begin(), filaments.end(), compatible))
         return false;
-
-    const auto changes = print.model().get_curr_plate_custom_gcodes();
-    if (changes.mode == CustomGCode::MultiAsSingle)
-        for (const auto &change : CustomGCode::custom_tool_changes_up_to(
-                 changes, config.filament_diameter.size(), object.slicing_parameters().object_print_z_max))
-            if (change.second && !compatible(change.second - 1))
-                return false;
 
     if (cfg.support_filament != 0)
         return compatible(cfg.support_filament.value - 1);

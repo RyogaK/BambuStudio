@@ -244,7 +244,8 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
     bool invalidated = false;
 
     for (const t_config_option_key &opt_key : opt_keys) {
-        if (opt_key == "is_infill_first" || opt_key == "filament_type" || opt_key == "filament_is_mixed" || opt_key == "print_in_clockwise")
+        if (opt_key == "is_infill_first" || opt_key == "filament_type" || opt_key == "filament_is_mixed" ||
+            opt_key == "filament_mixed_components" || opt_key == "print_in_clockwise")
             for (PrintObject *object : m_objects)
                 if (object->config().support_anchor_small_islands && object->config().enable_support && is_auto(object->config().support_type))
                     invalidated |= object->invalidate_step(posSupportMaterial);

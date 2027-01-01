@@ -230,7 +230,7 @@ TEST_CASE("Automatic supports anchor unsupported extrusion paths", "[SupportIsla
                 config.option<ConfigOptionStrings>("filament_type")->values[0] = "PETG";
                 config.option<ConfigOptionStrings>("filament_type")->values[1] = "PETG";
             }
-            SECTION("a third filament is available for support") {
+            SECTION("a third filament is available") {
                 config.set_num_filaments(3);
                 config.set_key_value("filament_diameter", new ConfigOptionFloats{1.75, 1.75, 1.75});
                 config.set_key_value("filament_colour", new ConfigOptionStrings{"#EE0000", "#00EE00", "#0000EE"});
@@ -248,15 +248,31 @@ TEST_CASE("Automatic supports anchor unsupported extrusion paths", "[SupportIsla
                     object->volumes.front()->mmu_segmentation_facets.set_triangle_from_string(0, "8");
                     REQUIRE(object->is_mm_painted());
                 }
-                SECTION("a virtual blend of two PLA colors is not an ordinary PLA base") {
+                SECTION("a virtual slot combines two colors") {
                     config.set_key_value("filament_type", new ConfigOptionStrings{"PLA", "PLA", "PLA"});
                     config.set_key_value("filament_is_support", new ConfigOptionBools{false, false, false});
                     config.set_key_value("filament_is_mixed", new ConfigOptionBools{false, false, true});
                     config.set_key_value("filament_mixed_components", new ConfigOptionStrings{"", "", "1,2"});
                     config.set_key_value("filament_mixed_sublayer_ratios", new ConfigOptionStrings{"", "", "0.5,0.5"});
-                    config.set_deserialize_strict({{"support_filament", "3"}, {"support_interface_filament", "0"},
-                                                   {"enable_mixed_color_sublayer", "1"}});
-                    expect_anchor = false;
+                    config.set_deserialize_strict({{"support_filament", "1"}, {"support_interface_filament", "0"},
+                                                   {"support_top_z_distance", "0.2"}, {"enable_mixed_color_sublayer", "1"}});
+                    SECTION("a blended island uses the materials of its components") {
+                        object->volumes[1]->config.set_key_value("extruder", new ConfigOptionInt(3));
+                        change_material = true;
+                    }
+                    SECTION("a blend elsewhere leaves a solid-color island eligible") {
+                        object->volumes.front()->config.set_key_value("extruder", new ConfigOptionInt(3));
+                        object->volumes[1]->config.set_key_value("extruder", new ConfigOptionInt(1));
+                    }
+                    SECTION("a support-only component cannot form the model contact") {
+                        object->volumes[1]->config.set_key_value("extruder", new ConfigOptionInt(3));
+                        config.option<ConfigOptionBools>("filament_is_support")->get_at(1) = true;
+                        expect_anchor = false;
+                    }
+                    SECTION("an explicitly selected support base must be a physical filament") {
+                        config.set_deserialize_strict({{"support_filament", "3"}});
+                        expect_anchor = false;
+                    }
                 }
                 SECTION("the interface filament is also available to the base") {
                     config.set_deserialize_strict({{"support_interface_not_for_body", "0"}});
