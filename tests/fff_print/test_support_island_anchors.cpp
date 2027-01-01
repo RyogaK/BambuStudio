@@ -1048,6 +1048,8 @@ TEST_CASE("A tree reaches an open start from an unobstructed direction", "[Suppo
                                    {"support_interface_top_layers", "0"}, {"support_interface_filament", "1"}});
     bool blocked = false;
     bool side_wall = false;
+    bool thin_wall = false;
+    bool separate_cells = false;
     config.set_deserialize_strict({{"support_object_xy_distance", "0.35"}});
     SECTION("an organic tip also uses the opening") {
         config.set_deserialize_strict({{"support_style", "tree_organic"}});
@@ -1058,13 +1060,22 @@ TEST_CASE("A tree reaches an open start from an unobstructed direction", "[Suppo
     SECTION("the entire sector is inside the adjacent model clearance") {
         side_wall = blocked = true;
     }
+    SECTION("only the far side of a thin wall has room for the branch") {
+        side_wall = thin_wall = true;
+        config.set_deserialize_strict({{"tree_support_tip_diameter", "1.6"}});
+        SECTION("the contacts fall in separate sampling cells") {
+            config.set_deserialize_strict({{"tree_support_branch_diameter", "2"}});
+            separate_cells = true;
+        }
+        SECTION("both ends share a sampling cell") {}
+    }
     SECTION("the only opening lies between the usual directions") {}
     SECTION("a blocker across the opening is respected") { blocked = true; }
 
     Model model;
     ModelObject *object = model.add_object();
     object->add_volume(make_cube(6., 6., 6.2));
-    auto wall = make_cube(6., 6., 0.2);
+    auto wall = make_cube(thin_wall ? 0.42 : 6., 6., 0.2);
     wall.translate(14.f, 0.f, 6.f);
     object->add_volume(std::move(wall));
     auto mask = make_cube((blocked ? 1.6 : 1.29) - (side_wall ? 0.35 : 0.), 6., 6.2);
@@ -1080,9 +1091,11 @@ TEST_CASE("A tree reaches an open start from an unobstructed direction", "[Suppo
     print.process();
     PrintObject &part = *print.get_object(0);
     Layer *layer = part.layers().back();
-    const Point start = get_extents(layer->lslices).max + Point::new_scale(-5.75, -3.);
+    const Point start = get_extents(layer->lslices).max +
+                        (thin_wall ? Point::new_scale(-0.22, -4.5) : Point::new_scale(-5.75, -3.));
     ExtrusionPath path(erExternalPerimeter, 0.08, 0.42f, 0.2f);
-    path.polyline.points = {start, start + Point::new_scale(3., 0.)};
+    const Point end = start + (thin_wall ? Point::new_scale(0., 3.) : Point::new_scale(3., 0.));
+    path.polyline.points = {start, end};
     ExtrusionEntityCollection group;
     group.append(path);
     auto *region = layer->get_region(0);
@@ -1100,6 +1113,8 @@ TEST_CASE("A tree reaches an open start from an unobstructed direction", "[Suppo
         return;
     }
     const auto tips = union_ex(support->support_fills.polygons_covered_by_width());
+    if (separate_cells)
+        CHECK(Geometry::contains(tips, end));
     auto hit = std::find_if(tips.begin(), tips.end(), [&](const ExPolygon &tip) { return tip.contains(start); });
     REQUIRE((hit != tips.end()) == !blocked);
     if (!blocked) {
