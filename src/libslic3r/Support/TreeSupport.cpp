@@ -4276,6 +4276,7 @@ void TreeSupport::draw_circles()
         // Sorted by width, widest first.
         std::vector<WidenedArea> widened_areas;
         Points direct_branch_centers;
+        Polygons contact_footprints;
     };
     std::vector<LayerDrawData> layer_draw_data(m_ts_data->layer_heights.size());
 
@@ -4392,6 +4393,7 @@ void TreeSupport::draw_circles()
                                 gap = std::max<coordf_t>(gap, config.support_object_first_layer_gap.value);
                             area = avoid_object_remove_extra_small_parts(disk, offset_ex(m_ts_data->m_layer_outlines[obj_layer_nr], scale_(gap)));
                             append(relaxed_base_areas, area);
+                            polygons_append(data.contact_footprints, to_polygons(area));
                         } else
                             area = avoid_object_remove_extra_small_parts(disk, get_draw_collision(node, false));
                         if (!area.empty())
@@ -4692,17 +4694,13 @@ void TreeSupport::draw_circles()
                                                            const auto bbox_size = get_extents(hole).size();
                                                            if (bbox_size[0] >= scale_(2) || bbox_size[1] >= scale_(2))
                                                                return false;
-                                                           // A roof can surround the same branch on several layers.
+                                                           // A contact wall borders the opening left by its tip.
+                                                           if (area_group.type == SupportLayer::BaseType && !data.contact_footprints.empty())
+                                                               return intersection_clipped({hole}, data.contact_footprints, ApplySafetyOffset::Yes).empty();
+                                                           // A roof can surround the branch on several layers.
                                                            if (area_group.type == SupportLayer::RoofType || area_group.type == SupportLayer::Roof1stLayer)
                                                                for (const Point &center : data.direct_branch_centers)
                                                                    if (hole.contains(center))
-                                                                       return false;
-                                                           // A small opening beside a direct contact is intentional:
-                                                           // filling it would erase the wall supporting the seam.
-                                                           const size_t above_id = obj_layer_nr + 1;
-                                                           if (above_id < m_anchor_contacts.size() && !m_anchor_contacts[above_id].empty())
-                                                               for (const auto &tip : m_anchor_contacts[above_id])
-                                                                   if (get_extents(tip).inflated(line_width_scaled).overlap(get_extents(hole)))
                                                                        return false;
                                                            return true;
                                                        }),
