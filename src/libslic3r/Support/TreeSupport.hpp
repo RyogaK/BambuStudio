@@ -425,7 +425,9 @@ public:
     void detect_overhangs(bool check_support_necessity = false);
 
     const IslandAnchors &anchor_geometry() const { return m_anchors; }
-    const std::vector<Polygons> &anchor_contacts() const { return m_anchor_contacts; }
+    const IslandAnchorLayers &anchor_sites() const { return m_anchor_sites; }
+    using InsertTip = std::function<bool(const Point &, const Polygon &)>;
+    Polygons insert_anchor_points(size_t id, double scaled_tip_radius, size_t depth, const InsertTip &insert);
 
     SupportNode* create_node(const Point  position,
         const int    distance_to_top,
@@ -637,7 +639,6 @@ private:
     IslandAnchors m_anchors;
     IslandAnchorLayers m_anchor_sites;
     std::vector<Polygons> m_anchor_contacts;
-    void prepare_anchors();
     void finish_anchors();
 
     void generate_contact_points();

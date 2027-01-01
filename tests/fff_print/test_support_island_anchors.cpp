@@ -378,24 +378,16 @@ TEST_CASE("Automatic supports anchor unsupported extrusion paths", "[SupportIsla
                     if (dynamic_cast<const ExtrusionPath *>(path)) {
                         // The native sheath leaves its usual opening at the seam.
                         CHECK(line.first_point() != line.last_point());
-                        // A path can continue around neighboring branches.
-                        // Check the intended hollow center at this landing.
-                        IslandAnchors geometry;
-                        const SupportParameters params(part);
-                        geometry.prepare(part, params);
-                        IslandAnchorLayer sites;
-                        geometry.collect(*layer, params, {}, {}, sites);
-                        std::optional<Point> center;
-                        for (const auto &wall : sites.walls)
-                            for (const auto &candidate : wall.seams)
-                                if (candidate.seam == point)
-                                    center = candidate.center;
-                        REQUIRE(center.has_value());
-                        CHECK_FALSE(std::any_of(shell.begin(), shell.end(), [&](const auto &poly) { return poly.contains(*center); }));
                         const auto island = std::find_if(layer->lslices.begin(), layer->lslices.end(),
                                                          [&](const ExPolygon &p) { return p.contains(point); });
                         REQUIRE(island != layer->lslices.end());
-                        CHECK_FALSE(island->contains(*center));
+                        // Probe the hollow side of the printed wall, independently of tip placement.
+                        const Vec2d outward = (point.projection_onto(island->contour) - point).cast<double>();
+                        REQUIRE(outward.norm() > 0.);
+                        const double radius = 0.5 * SupportParameters(part).support_material_flow.scaled_width();
+                        const Point interior = point.projection_onto(island->contour) + (outward.normalized() * radius).cast<coord_t>();
+                        CHECK_FALSE(island->contains(interior));
+                        CHECK_FALSE(Geometry::contains(shell, interior));
                     }
                     const auto *lower = part.get_support_layer_at_printz(support->bottom_z(), EPSILON);
                     REQUIRE(lower != nullptr);

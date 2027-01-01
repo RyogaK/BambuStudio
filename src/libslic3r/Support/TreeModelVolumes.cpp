@@ -58,8 +58,7 @@ TreeModelVolumes::TreeModelVolumes(
 #ifdef SLIC3R_TREESUPPORTS_PROGRESS
     double progress_multiplier, double progress_offset, 
 #endif // SLIC3R_TREESUPPORTS_PROGRESS
-    const std::vector<Polygons>& additional_excluded_areas, const IslandAnchors *anchors,
-    const std::vector<Polygons> *direct_contacts) :
+    const std::vector<Polygons>& additional_excluded_areas, const IslandAnchors *anchors) :
     // -2 to avoid rounding errors
     m_max_move{ std::max<coord_t>(max_move - 2, 0) }, m_max_move_slow{ std::max<coord_t>(max_move_slow - 2, 0) },
 #ifdef SLIC3R_TREESUPPORTS_PROGRESS
@@ -146,13 +145,6 @@ TreeModelVolumes::TreeModelVolumes(
                     outlines[layer_idx].insert(outlines[layer_idx].end(), machine_borders.begin(), machine_borders.end());
                     outlines_extrudable[layer_idx] = polygons_simplify(to_polygons(intersection_ex(lslices,
                         offset2_ex(lslices, -float(extrusion_width_scaled) / 2, float(extrusion_width_scaled)))), mesh_settings.resolution);
-                    // Tiny islands may disappear in the width filter even when the wall
-                    // was extruded. Keep their top gap for every other branch so the
-                    // chosen contact does not end up in the hollow interior of a merge.
-                    if (direct_contacts && layer_idx < direct_contacts->size() && !(*direct_contacts)[layer_idx].empty()) {
-                        const Polygons local = offset((*direct_contacts)[layer_idx], float(extrusion_width_scaled));
-                        outlines_extrudable[layer_idx] = union_(outlines_extrudable[layer_idx], intersection(lslices, local));
-                    }
                     outlines_extrudable[layer_idx].insert(outlines_extrudable[layer_idx].end(), machine_borders.begin(), machine_borders.end());
                 }
         });
