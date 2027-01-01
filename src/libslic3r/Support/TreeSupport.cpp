@@ -5182,7 +5182,6 @@ void TreeSupport::prune_floating_supports()
     // A support layer is carried either by the support printed right below it, or by the model it came to rest
     // on. That model top sits gap_object_support below the support bottom, since the gap is left on purpose.
     const PrintObjectConfig &config             = m_object->config();
-    const coordf_t           gap_object_support = std::max(0., m_slicing_params.gap_object_support);
     // Support standing on the plate is carried by definition, and so is support resting on the raft, whose top
     // is not among the object slices searched below. This cannot be keyed off the lowest entry left in ts_layers:
     // draw_circles() drops the layers that got no node, so that entry may well be the first one up in the air.
@@ -5196,10 +5195,6 @@ void TreeSupport::prune_floating_supports()
     // Footprint of the thinnest branch the tree will ever print, and hence the least support that can still be
     // standing under a region rather than touching it by accident.
     const double   min_anchor_area         = M_PI * SQ(scaled<double>(MIN_BRANCH_RADIUS));
-
-    std::vector<coordf_t> obj_print_z;
-    obj_print_z.reserve(m_object->layers().size());
-    for (const Layer *object_layer : m_object->layers()) obj_print_z.emplace_back(object_layer->print_z);
 
     size_t     num_pruned = 0;
     ExPolygons support_below; // everything printed on the previous support layer
@@ -5254,16 +5249,11 @@ void TreeSupport::prune_floating_supports()
             // far away to matter: on a plate full of small parts the rest of it is pure overhead.
             layer_bbox.offset(scale_(carry_slack) + SCALED_EPSILON);
 
-            const int top_obj_layer_nr = int(std::upper_bound(obj_print_z.begin(), obj_print_z.end(), bottom_z + EPSILON) - obj_print_z.begin()) - 1;
-            // Walk down by print_z instead of by a layer count. With adaptive layer height the object layers are
-            // thinner than m_slicing_params.layer_height, so a count derived from that nominal height spans less
-            // than the real gap and the model actually carrying this region would be missed, pruning it away.
-            // One local layer of slack on top of the gap, the support bottom need not line up with an object layer.
-            const coordf_t lowest_z = top_obj_layer_nr >= 0 ? bottom_z - gap_object_support - m_object->get_layer(top_obj_layer_nr)->height : 0.;
             Polygons support_candidates = ClipperUtils::clip_clipper_polygons_with_subject_bbox(support_below, layer_bbox);
             Polygons candidates         = support_candidates;
-            for (int obj_layer_nr = top_obj_layer_nr; obj_layer_nr >= 0 && obj_print_z[obj_layer_nr] >= lowest_z - EPSILON; obj_layer_nr--)
-                append(candidates, ClipperUtils::clip_clipper_polygons_with_subject_bbox(m_object->get_layer(obj_layer_nr)->lslices, layer_bbox));
+            for_each_model_layer_below_support(*m_object, bottom_z, bottom_z + EPSILON, [&](const Layer &layer) {
+                append(candidates, ClipperUtils::clip_clipper_polygons_with_subject_bbox(layer.lslices, layer_bbox));
+            });
             carrier         = offset_ex(union_ex(candidates), scale_(carry_slack));
             support_carrier = offset_ex(union_ex(support_candidates), scale_(carry_slack));
         }
