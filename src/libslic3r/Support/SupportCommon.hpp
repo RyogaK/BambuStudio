@@ -122,9 +122,7 @@ void generate_support_toolpaths(
     // Non-owning; entries are moved from when extruded. Null when the caller has no organic lightning.
     std::vector<Polylines>              *lightning_infill_lines = nullptr,
     // Organic tree only: checks cancellation while tagging paths that overlap cooldown areas.
-    std::function<void()>                throw_on_cancel = {},
-    // Optional mask indexed by support layer. Keep the original pattern phase.
-    const std::vector<bool>             &skip_layers = {});
+    std::function<void()>                throw_on_cancel = {});
 
 // FN_HIGHER_EQUAL: the provided object pointer has a Z value >= of an internal threshold.
 // Find the first item with Z value >= of an internal threshold of fn_higher_equal.

@@ -2287,10 +2287,8 @@ void generate_support_toolpaths(
     const SupportGeneratorLayersPtr     &base_interface_layers,
     const std::vector<ExPolygons>       &cooldown_areas,
     std::vector<Polylines>              *lightning_infill_lines,
-    std::function<void()>                throw_on_cancel,
-    const std::vector<bool>             &skip_layers)
+    std::function<void()>                throw_on_cancel)
 {
-    assert(skip_layers.empty() || (skip_layers.size() == support_layers.size() && !slicing_params.has_raft()));
     std::vector<float>      angles { support_params.base_angle };
     if (config.support_base_pattern == smpRectilinearGrid)
         angles.push_back(support_params.interface_angle);
@@ -2418,7 +2416,7 @@ void generate_support_toolpaths(
     std::vector<LayerCache>             layer_caches(support_layers.size());
 
     tbb::parallel_for(tbb::blocked_range<size_t>(n_raft_layers, support_layers.size()),
-        [&config, &slicing_params, &support_params, &support_layers, &bottom_contacts, &top_contacts, &intermediate_layers, &interface_layers, &base_interface_layers, &cooldown_areas, &lightning_infill_lines, &layer_caches, &throw_on_cancel, &skip_layers,
+        [&config, &slicing_params, &support_params, &support_layers, &bottom_contacts, &top_contacts, &intermediate_layers, &interface_layers, &base_interface_layers, &cooldown_areas, &lightning_infill_lines, &layer_caches, &throw_on_cancel,
             &bbox_object, &angles, n_raft_layers, link_max_length_factor]
             (const tbb::blocked_range<size_t>& range) {
         // Indices of the 1st layer in their respective container at the support layer height.
@@ -2454,10 +2452,10 @@ void generate_support_toolpaths(
         {
             if (throw_on_cancel)
                 throw_on_cancel();
-            if (!skip_layers.empty() && skip_layers[support_layer_id])
-                continue;
             SupportLayer &support_layer = *support_layers[support_layer_id];
             LayerCache   &layer_cache   = layer_caches[support_layer_id];
+            // The grid phase belongs to the layer, even when filling a subset of layers.
+            const float support_base_angle = angles[support_layer.id() % angles.size()];
             const float support_interface_angle = support_params.support_interface_angle(support_layer.interface_id(), config.support_interface_pattern);
             // Find polygons with the same print_z.
             SupportGeneratorLayerExtruded &bottom_contact_layer = layer_cache.bottom_contact_layer;
@@ -2567,7 +2565,7 @@ void generate_support_toolpaths(
                         interface_flow_src.with_height(float(layer_ex.layer->height));
                     filler->angle  = interface_as_base ?
                                          // If zero interface layers are configured, use the same angle as for the base layers.
-                                        angles[support_layer_id % angles.size()] :
+                                        support_base_angle :
                                          // Use interface angle for the interface layers.
                                         raft_contact ? support_params.raft_interface_angle(support_layer.interface_id()) : support_interface_angle;
                     double density = raft_contact ? support_params.raft_interface_density :
@@ -2649,7 +2647,7 @@ void generate_support_toolpaths(
             // Base support or flange.
             if (! base_layer.empty() && ! base_layer.polygons_to_extrude().empty()) {
                 Fill             *filler          = filler_support.get();
-                filler->angle = angles[support_layer_id % angles.size()];
+                filler->angle = support_base_angle;
                 // We don't use $base_flow->spacing because we need a constant spacing
                 // value that guarantees that all layers are correctly aligned.
                 assert(! base_layer.layer->bridging);
