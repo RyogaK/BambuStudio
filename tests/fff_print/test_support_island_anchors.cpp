@@ -910,12 +910,10 @@ TEST_CASE("A hybrid tree can anchor a second-layer wall on the build plate", "[S
     REQUIRE(std::any_of(base.begin(), base.end(), [&](const ExPolygon &area) { return area.contains(seam); }));
 }
 
-TEST_CASE("A neighboring organic branch does not swallow the contact under a narrow wall", "[SupportIslandAnchor]")
+TEST_CASE("A neighboring branch leaves the contact wall under a narrow start", "[SupportIslandAnchor]")
 {
     auto config = anchor_config();
-    config.set_deserialize_strict({{"support_type", "tree(auto)"}, {"support_style", "tree_organic"},
-                                   {"support_interface_filament", "1"}, {"support_top_z_distance", "0.2"},
-                                   {"support_interface_top_layers", "3"}, {"support_interface_spacing", "0.5"},
+    config.set_deserialize_strict({{"support_type", "tree(auto)"}, {"support_interface_filament", "1"},
                                    {"support_line_width", "0.42"}, {"tree_support_tip_diameter", "1.5"},
                                    {"wall_generator", "classic"}, {"wall_loops", "1"}, {"outer_wall_line_width", "0.45"}});
     Model model;
@@ -927,7 +925,16 @@ TEST_CASE("A neighboring organic branch does not swallow the contact under a nar
     };
     box(0.f, 0.f, 0.f, 4.f, 8.f);
     box(13.75f, 1.75f, 6.f, 0.5f, 0.6f);
-    box(11.5f, -0.5f, 6.6f, 5.f, 2.f);
+    SECTION("An organic tip crosses the top gap") {
+        config.set_deserialize_strict({{"support_style", "tree_organic"}, {"support_top_z_distance", "0.2"},
+                                       {"support_interface_top_layers", "3"}, {"support_interface_spacing", "0.5"}});
+        box(11.5f, -0.5f, 6.6f, 5.f, 2.f);
+    }
+    SECTION("A bare hybrid tip retains its opening at zero gap") {
+        config.set_deserialize_strict({{"support_style", "tree_hybrid"}, {"support_top_z_distance", "0"},
+                                       {"support_interface_top_layers", "0"}});
+        box(12.5f, 0.5f, 6.6f, 3.f, 2.f);
+    }
     object->add_instance()->set_offset(Vec3d(80., 80., 0.));
     object->ensure_on_bed();
     Print print;
