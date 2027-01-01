@@ -1269,8 +1269,8 @@ void generate_initial_areas(
             if (tree_support && overhang_idx < tree_support->anchor_sites().size() &&
                 !tree_support->anchor_sites()[overhang_idx].walls.empty()) {
                 tips = tree_support->insert_anchor_points(overhang_idx, config.min_radius, std::max<size_t>(1, config.z_distance_top_layers),
-                    [&](const Point &point, const Polygon &tip) {
-                        return rich_interface_placer.insert_anchor(point, tip, LayerIndex(overhang_idx - 1));
+                    [&](const Point &, const Point &center, const Polygon &tip) {
+                        return rich_interface_placer.insert_anchor(center, tip, LayerIndex(overhang_idx - 1));
                     });
             }
             if (overhang_idx < first_support_layer + z_distance_delta || overhangs[overhang_idx].empty())

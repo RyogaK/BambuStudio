@@ -6996,8 +6996,6 @@ static bool place_contact_rim(const Point &contact, const Vec2d &outward, double
                               const Insert &insert)
 {
     auto try_direction = [&](const Vec2d &direction) {
-        if (direction.dot(outward) <= 0.)
-            return false;
         Point center = contact;
         center += (rim * direction.normalized()).cast<coord_t>();
         return !contains(blocked, center) && insert(center);
@@ -7007,7 +7005,8 @@ static bool place_contact_rim(const Point &contact, const Vec2d &outward, double
     Polygon locus = make_circle(rim, std::clamp(resolution, 1., rim));
     locus.rotate(std::atan2(-outward.y(), -outward.x()));
     locus.translate(contact);
-    for (auto &arc : diff_pl(locus.split_at_first_point(), blocked)) {
+    // Clip the closed circle so an opening across its first vertex stays one arc.
+    for (auto &arc : diff_pl(Polygons{locus}, blocked)) {
         arc.clip_end(0.5 * arc.length());
         if (arc.points.size() >= 2 && try_direction((arc.last_point() - contact).cast<double>()))
             return true;
@@ -7054,7 +7053,7 @@ Polygons TreeSupport::insert_anchor_points(size_t id, double scaled_tip_radius, 
         blocked.push_back(island->contour);
         return place_contact_rim(point, outward, rim, union_(blocked), resolution, [&](const Point &center) {
             Polygon tip = IslandAnchors::disk(center, radius);
-            if (!insert(center, tip))
+            if (!insert(point, center, tip))
                 return false;
             claimed.emplace_back(std::move(tip));
             return true;
@@ -7200,7 +7199,10 @@ void TreeSupport::generate_contact_points()
                 overhang_gap_height = m_object->get_layer(layer_nr - 1)->height;
             };
 
-            auto insert_point = [&](Point pt, const ExPolygon& overhang, double radius, bool force_add = false, bool add_interface=true) {
+            // A hollow tip occupies the sampling cell of the model contact.
+            // Only the node geometry needs the offset to the centre of the ring.
+            auto insert_point = [&](Point pt, const ExPolygon& overhang, double radius, bool force_add = false,
+                                    bool add_interface = true, const Point *center = nullptr) {
                 Point        hash_pos = pt / ((radius_scaled + 1) / 1);
                 SupportNode* contact_node = nullptr;
                 if (force_add || !already_inserted.count(hash_pos)) {
@@ -7213,7 +7215,7 @@ void TreeSupport::generate_contact_points()
                     // height=z_distance_top: it's height is exactly the gap distance (the layer height once pre-split)
                     // dist_mm_to_top=0: it directly contacts the bottom
                     if (bottom_z - overhang_top_z < m_object->get_layer(0)->print_z - EPSILON) return contact_node; // dont add it if overlapping with the initial layer
-                    contact_node = m_ts_data->create_node(pt, -overhang_gap_layers, layer_nr - 1, roof_layers + overhang_gap_layers, to_buildplate, SupportNode::NO_PARENT, bottom_z,
+                    contact_node = m_ts_data->create_node(center ? *center : pt, -overhang_gap_layers, layer_nr - 1, roof_layers + overhang_gap_layers, to_buildplate, SupportNode::NO_PARENT, bottom_z,
                                                           overhang_gap_height, 0, radius);
                     contact_node->overhang = overhang;
                     contact_node->is_sharp_tail = is_sharp_tail;
@@ -7239,14 +7241,16 @@ void TreeSupport::generate_contact_points()
                 overhang_top_z = 0.;
                 overhang_gap_layers = 0;
                 overhang_gap_height = layer->lower_layer->height;
-                m_anchor_contacts[layer_nr] = insert_anchor_points(layer_nr, scaled<double>(tip_radius), 1, [&](const Point &center, const Polygon &tip) {
-                    auto *node = insert_point(center, ExPolygon(tip), unscale<double>(get_extents(tip).size().x()) * 0.5, false, false);
-                    if (!node)
-                        return false;
-                    node->direct_contact = true;
-                    node->support_roof_layers_below = -1;
-                    return true;
-                });
+                m_anchor_contacts[layer_nr] = insert_anchor_points(layer_nr, scaled<double>(tip_radius), 1,
+                    [&](const Point &contact, const Point &center, const Polygon &tip) {
+                        const double radius = 0.5 * unscale<double>(get_extents(tip).size().x());
+                        auto *node = insert_point(contact, ExPolygon(tip), radius, false, false, &center);
+                        if (!node)
+                            return false;
+                        node->direct_contact = true;
+                        node->support_roof_layers_below = -1;
+                        return true;
+                    });
             }
             for (const auto& overhang_with_type : layer->loverhangs_with_type)  {
                 const auto &overhang_part = overhang_with_type.first;
