@@ -8,6 +8,7 @@
 #include "I18N.hpp"
 #include "Layer.hpp"
 #include "MutablePolygon.hpp"
+#include "Support/SupportAnchors.hpp"
 #include "Support/SupportMaterial.hpp"
 #include "Support/TreeSupport.hpp"
 #include "Surface.hpp"
@@ -6108,6 +6109,7 @@ void PrintObject::_generate_support_material()
         PrintObjectSupportMaterial support_material(this, m_slicing_params);
         support_material.generate(*this);
     }
+    IslandAnchors::anchor_support_roots(*this);
 
     // BBS multi-diameter: pin the raft layers to the filament the raft was sized for, so ToolOrdering and the
     // G-code export print them with it instead of whatever "don't care" filament is active.

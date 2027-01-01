@@ -1,9 +1,13 @@
 #include "SupportAnchors.hpp"
+#include "SupportCommon.hpp"
 #include "SupportParameters.hpp"
+#include "../Algorithm/LineSegmentation/LineSegmentation.hpp"
 #include "../ClipperUtils.hpp"
 #include "../ExtrusionLoopSimplify.hpp"
 #include "../Layer.hpp"
 #include "../Print.hpp"
+
+#include <utility>
 
 namespace Slic3r {
 namespace {
@@ -227,6 +231,34 @@ ExtrusionLoop printable_loop(ExtrusionLoop loop, const PrintConfig &config)
     return loop;
 }
 
+template<class Visit>
+void visit_paths(const ExtrusionEntity &entity, const Visit &visit_path, double clip = 0.)
+{
+    if (entity.is_collection()) {
+        for (const auto *child : static_cast<const ExtrusionEntityCollection &>(entity).entities)
+            visit_paths(*child, visit_path, clip);
+    } else if (entity.is_loop()) {
+        if (entity.length() > clip)
+            for (const auto &path : static_cast<const ExtrusionLoop &>(entity).paths)
+                visit_path(path);
+    } else if (const auto *multi = dynamic_cast<const ExtrusionMultiPath *>(&entity)) {
+        for (const auto &path : multi->paths)
+            visit_path(path);
+    } else if (const auto *path = dynamic_cast<const ExtrusionPath *>(&entity))
+        visit_path(*path);
+}
+
+template<class Visit>
+void visit_model_paths(const Layer &layer, const Visit &visit_path)
+{
+    const double clip = seam_clip(*layer.object());
+    for (const LayerRegion *region : layer.regions()) {
+        visit_paths(region->perimeters, visit_path, clip);
+        visit_paths(region->fills, visit_path, clip);
+        visit_paths(region->thin_fills, visit_path, clip);
+    }
+}
+
 // In a narrow recess an outer loop may touch the previous extrusion only
 // at one end, even though the whole loop lies inside the lower mesh slice.
 // Rank starts by the overlap of their two extrusion widths. An empty gap
@@ -271,26 +303,7 @@ std::optional<Point> partial_model_contact(const ExtrusionLoop &loop, const Laye
             start.overlap = std::max(start.overlap, start.radius + radius - distance);
         }
     };
-    auto visit = [&](auto &self, const ExtrusionEntity &entity) -> void {
-        if (entity.is_collection()) {
-            for (const auto *child : static_cast<const ExtrusionEntityCollection &>(entity).entities)
-                self(self, *child);
-        } else if (entity.is_loop()) {
-            if (entity.length() <= clip)
-                return;
-            for (const auto &path : static_cast<const ExtrusionLoop &>(entity).paths)
-                measure(path);
-        } else if (const auto *multi = dynamic_cast<const ExtrusionMultiPath *>(&entity)) {
-            for (const auto &path : multi->paths)
-                measure(path);
-        } else if (const auto *path = dynamic_cast<const ExtrusionPath *>(&entity))
-            measure(*path);
-    };
-    for (const LayerRegion *region : lower.regions()) {
-        visit(visit, region->perimeters);
-        visit(visit, region->fills);
-        visit(visit, region->thin_fills);
-    }
+    visit_model_paths(lower, measure);
     const auto [worst, best] = std::minmax_element(starts.begin(), starts.end(),
         [](const Start &a, const Start &b) { return a.overlap < b.overlap; });
     if (worst->overlap > 0. || best->overlap <= 0.)
@@ -698,6 +711,223 @@ void IslandAnchorLayer::install(Layer &layer, const std::function<bool(const Isl
                 break;
         for (const auto &candidate : wall.points)
             install(candidate);
+    }
+}
+
+namespace {
+
+void mark_start(SupportLayer &layer, const ExtrusionEntity &line)
+{
+    // Chaining may reverse a path after support generation.
+    layer.support_path_starts.push_back(line.first_point());
+    layer.support_path_starts.push_back(line.last_point());
+}
+
+// A landing is a new support island over a printed top surface. A continuation
+// of a neighboring branch cannot become a landing just by crossing that surface.
+ExPolygons support_landings(const SupportLayer &root, const Polygons &top)
+{
+    if (top.empty())
+        return {};
+
+    const auto areas = [](const SupportLayer &layer) {
+        return layer.support_islands.empty() ? union_ex(layer.support_fills.polygons_covered_by_width()) : layer.support_islands;
+    };
+    const SupportLayer *lower = root.object()->get_support_layer_at_printz(root.bottom_z(), EPSILON);
+    const ExPolygons below = lower && !lower->support_fills.empty() ? areas(*lower) : ExPolygons{};
+    ExPolygons fresh;
+    for (ExPolygon &island : areas(root))
+        if (!intersection_ex(island, top).empty() && intersection_ex(below, island).empty())
+            fresh.emplace_back(std::move(island));
+    return fresh;
+}
+
+// The same XY span is either interface or base. Keep split base strokes at
+// the top level so tool ordering never has to process a mixed-role group.
+void split_interface(ExtrusionEntityCollection &group, const std::vector<ExPolygons> &regions, ExtrusionEntityCollection &base)
+{
+    ExtrusionEntityCollection original;
+    original.entities.swap(group.entities);
+    for (ExtrusionEntity *&entity : original.entities) {
+        if (auto *nested = dynamic_cast<ExtrusionEntityCollection *>(entity)) {
+            split_interface(*nested, regions, base);
+            if (nested->empty())
+                continue;
+        } else if (entity->role() == erSupportMaterialInterface) {
+            ExtrusionEntityCollection outside;
+            const size_t previous = base.entities.size();
+            visit_paths(*entity, [&](const ExtrusionPath &path) {
+                for (auto &part : Algorithm::LineSegmentation::polyline_segmentation(path.polyline, regions)) {
+                    ExtrusionPath segment(std::move(part.polyline), path);
+                    if (part.clip_idx != 0) {
+                        segment.set_extrusion_role(erSupportMaterial);
+                        base.append(std::move(segment));
+                    } else
+                        outside.append(std::move(segment));
+                }
+            });
+            if (base.entities.size() != previous) {
+                group.append(std::move(outside.entities));
+                continue;
+            }
+        }
+        group.entities.push_back(std::exchange(entity, nullptr));
+    }
+}
+
+// Continue only the actual bottom strokes across the Z gap. There is no new
+// outline, branch or fill pattern, and the model's paths stay untouched.
+void close_bottom_gap(PrintObject &object, const Layer &model, const SupportLayer &root, const ExPolygons &mask,
+                      const SupportParameters &params)
+{
+    ExtrusionEntityCollection strokes;
+    visit_paths(root.support_fills, [&](const ExtrusionPath &path) {
+        if (path.role() != erSupportIroning && !path.is_force_no_extrusion())
+            path.intersect_expolygons(mask, &strokes);
+    });
+    if (strokes.empty())
+        return;
+    std::vector<double> heights;
+    if (params.independent_layer_height) {
+        const double gap = root.bottom_z() - model.print_z;
+        const auto steps = size_t(std::ceil((gap - EPSILON) / object.slicing_parameters().max_suport_layer_height));
+        for (size_t i = 1; i < steps; ++i)
+            heights.push_back(model.print_z + gap * i / steps);
+    } else {
+        for (const Layer *l = model.upper_layer; l && l->print_z < root.bottom_z() - EPSILON; l = l->upper_layer)
+            heights.push_back(l->print_z);
+    }
+    heights.push_back(root.bottom_z());
+
+    auto &layers = object.support_layers();
+    double bottom = model.print_z;
+    const auto footprint = union_ex(strokes.polygons_covered_by_width());
+    for (double z : heights) {
+        const double height = z - bottom;
+        SupportLayer *layer = object.get_support_layer_at_printz(z, EPSILON);
+        if (!layer) {
+            auto pos = std::lower_bound(layers.begin(), layers.end(), z, [](const auto *l, double z) { return l->print_z < z; });
+            layer = *object.insert_support_layer(pos, size_t(pos - layers.begin()), 0, height, z, z - 0.5 * height);
+        } else if (layer->support_fills.empty()) {
+            layer->height = height;
+            layer->slice_z = z - 0.5 * height;
+        }
+        for (auto *line : strokes.entities) {
+            auto &path = static_cast<ExtrusionPath &>(*line);
+            path.set_extrusion_role(erSupportMaterial);
+            path.height = float(height);
+            path.mm3_per_mm = params.support_material_flow.with_width(path.width).with_height(path.height).mm3_per_mm();
+            if (z == heights.front())
+                mark_start(*layer, path);
+        }
+        expolygons_append(layer->support_islands, footprint);
+        layer->support_fills.append(strokes.entities);
+        bottom = z;
+    }
+}
+
+void anchor_support_on_model(PrintObject &object, const SupportParameters &params, const SupportLayerPtrs &levels,
+                             size_t i, const Layer &model)
+{
+    SupportLayer &root = *levels[i];
+    const auto top = collect_region_slices_by_type(model, stTop);
+    const auto islands = support_landings(root, top);
+    if (islands.empty())
+        return;
+
+    const double gap = root.bottom_z() - model.print_z;
+    Polygons printed;
+    const auto box = get_extents(islands);
+    visit_model_paths(model, [&](const ExtrusionPath &path) {
+        if (path.role() != erIroning && !path.is_force_no_extrusion() && path.width > 0. &&
+            get_extents(path.polyline).inflated(scaled<coord_t>(path.width / 2)).overlap(box))
+            path.polygons_covered_by_width(printed, 0.f);
+    });
+    const auto exposed = intersection_ex(islands, top);
+    ExPolygons bearing = intersection_ex(exposed, printed);
+    Polygons contacts;
+    size_t end = i;
+    // Follow only the area common to the model and every intervening
+    // interface. A transition is already printed with the base tool.
+    for (; end < levels.size() && !bearing.empty(); ++end) {
+        SupportLayer &layer = *levels[end];
+        if (end != i && std::abs(layer.bottom_z() - levels[end - 1]->print_z) > EPSILON)
+            break;
+        Polygons boundary;
+        visit_paths(layer.support_fills, [&](const ExtrusionPath &path) {
+            const bool separate = !params.can_merge_support_regions && path.role() == erSupportMaterialInterface;
+            if (path.role() == erSupportIroning || path.is_force_no_extrusion() || path.polyline.points.size() < 2 ||
+                !get_extents(path.polyline).overlap(box) || intersection_pl(path.polyline, end == i ? islands : bearing).empty())
+                return;
+            if (end == i || !separate)
+                mark_start(layer, path);
+            if (separate) {
+                path.polygons_covered_by_width(boundary, 0.f);
+                return;
+            }
+            if (end == i && gap <= EPSILON)
+                return;
+            const double width = scale_(path.width);
+            auto wall = IslandAnchorWall::from_path(path.polyline, false, width);
+            if (path.polyline.is_closed())
+                wall.points.push_back({path.first_point(), path.first_point()});
+            for (const auto &site : wall.points)
+                if (Geometry::contains(bearing, site.seam))
+                    contacts.push_back(IslandAnchors::disk(site.center, IslandAnchors::tip_radius * width));
+        });
+        bearing = intersection_ex(bearing, boundary);
+    }
+    if (contacts.empty())
+        return;
+    // A lower step of the same model may be wider than the surface
+    // beside the root. Keep the entire vertical projection clear.
+    Polygons occupied;
+    for (const Layer *l = model.upper_layer; l && l->bottom_z() < root.bottom_z() - EPSILON; l = l->upper_layer)
+        polygons_append(occupied, l->lslices);
+    if (!occupied.empty())
+        contacts = diff(contacts, offset(occupied, scaled<float>(params.gap_xy + params.support_material_flow.width() / 2)));
+    const std::vector<ExPolygons> regions{intersection_ex(exposed, contacts)};
+    if (regions.front().empty())
+        return;
+    if (gap > EPSILON)
+        close_bottom_gap(object, model, root, regions.front(), params);
+    if (!params.can_merge_support_regions) {
+        for (size_t j = i; j + 1 < end; ++j) {
+            ExtrusionEntityCollection base;
+            split_interface(levels[j]->support_fills, regions, base);
+            if (j == i)
+                for (const auto *line : base.entities)
+                    mark_start(root, *line);
+            levels[j]->support_fills.append(std::move(base.entities));
+        }
+    }
+}
+
+} // namespace
+
+void IslandAnchors::anchor_support_roots(PrintObject &object)
+{
+    if (object.config().support_on_build_plate_only || object.support_layers().empty() || !can_anchor_islands(object))
+        return;
+
+    const SupportParameters params(object);
+    const SupportLayerPtrs levels = object.support_layers();
+    for (size_t i = 0; i < levels.size(); ++i) {
+        if (object.print()->canceled())
+            return;
+        // Independent layers can overlap in Z. Only a surface already
+        // printed before this extrusion can be its landing.
+        const SupportLayer &root = *levels[i];
+        if (!root.support_fills.empty())
+            for_each_model_layer_below_support(object, root.bottom_z(), root.print_z - EPSILON, [&](const Layer &model) {
+                anchor_support_on_model(object, params, levels, i, model);
+            });
+    }
+    const auto &layers = object.support_layers();
+    for (size_t i = 0; i < layers.size(); ++i) {
+        if (layers.size() != levels.size())
+            layers[i]->set_id(i);
+        sort_remove_duplicates(layers[i]->support_path_starts);
     }
 }
 

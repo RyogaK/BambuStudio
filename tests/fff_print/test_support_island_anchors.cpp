@@ -1,5 +1,6 @@
 #include <boost/filesystem.hpp>
 #include <fstream>
+#include <set>
 #include "libslic3r/GCode/GCodeProcessor.hpp"
 #include <catch2/catch.hpp>
 #include "libslic3r/ClipperUtils.hpp"
@@ -1373,4 +1374,117 @@ TEST_CASE("Cached support contacts reproduce model starts and motion", "[Support
     prepare(disabled);
     REQUIRE(disabled.load_cached_data(dir.path.string()) == 0);
     CHECK(disabled.get_object(0)->layers().empty());
+}
+
+TEST_CASE("Supports starting on a model keep their paths and contact through the interface", "[SupportIslandAnchor]")
+{
+    DynamicPrintConfig config;
+    config.apply(anchor_config());
+    config.set_deserialize_strict({{"support_on_build_plate_only", "0"}, {"support_interface_bottom_layers", "2"},
+        {"support_top_z_distance", "0.2"}, {"support_bottom_z_distance", "0"}, {"independent_support_layer_height", "0"},
+        {"initial_layer_speed", "5"}, {"initial_layer_acceleration", "500"}, {"enable_prime_tower", "0"}});
+    Model model;
+    auto *object = model.add_object();
+    object->add_volume(make_cube(28., 28., 2.));
+    auto upper = make_cube(8., 6., 1.);
+    upper.translate(10.f, 11.f, 6.f);
+    object->add_volume(std::move(upper));
+    object->add_instance()->set_offset(Vec3d(85., 85., 0.));
+    auto slice = [&](Print &print) {
+        print.auto_assign_extruders(object);
+        print.apply(model, config);
+        print.set_status_silent();
+        print.set_no_check_flag(true);
+        print.process();
+    };
+    SECTION("only the first interface and the first support above it use first layer limits") {
+        Print print;
+        slice(print);
+        const PrintObject &part = *print.get_object(0);
+        ExPolygons contact;
+        for (double z : {2.2, 2.4, 2.6, 2.8}) {
+            CAPTURE(z);
+            const SupportLayer *layer = part.get_support_layer_at_printz(z, EPSILON);
+            REQUIRE(layer);
+            Polygons base, boundary;
+            for (const auto *entity : layer->support_fills.entities)
+                entity->polygons_covered_by_width(entity->role() == erSupportMaterialInterface ? boundary : base, 0.f);
+            CHECK(layer->support_path_starts.empty() == (z == 2.4 || z == 2.8));
+            if (z <= 2.4)
+                CHECK_FALSE(boundary.empty());
+            if (z <= 2.6) {
+                contact = z == 2.2 ? union_ex(base) : intersection_ex(contact, base);
+                CHECK_FALSE(contact.empty());
+            }
+        }
+        namespace fs = boost::filesystem;
+        const fs::path file = fs::temp_directory_path() / fs::unique_path("%%%%-%%%%.gcode");
+        GCodeProcessorResult result;
+        print.export_gcode(file.string(), &result, nullptr);
+        fs::remove(file);
+        std::set<int> limited, regular;
+        for (const auto &move : result.moves) {
+            if (move.type != EMoveType::Extrude || !is_support(move.extrusion_role))
+                continue;
+            const int z = int(std::round(10. * move.position.z()));
+            if (z >= 22 && z <= 28)
+                (move.feedrate <= 5.f + EPSILON ? limited : regular).insert(z);
+        }
+        CHECK((limited == std::set<int>{22, 26}));
+        CHECK((regular == std::set<int>{24, 28}));
+    }
+    SECTION("the contact follows the tree root even on a different Z grid") {
+        config.set_deserialize_strict({{"support_type", "tree(auto)"}, {"support_style", "tree_slim"},
+            {"support_bottom_z_distance", "0.2"}, {"support_interface_filament", "1"}});
+        SECTION("synchronized") {
+            config.set_deserialize_strict({{"independent_support_layer_height", "0"}});
+        }
+        SECTION("independent") {
+            config.set_deserialize_strict({{"independent_support_layer_height", "1"}});
+        }
+        Print print;
+        slice(print);
+        ConstSupportLayerPtrs printed;
+        for (const SupportLayer *layer : print.get_object(0)->support_layers())
+            if (!layer->support_fills.empty())
+                printed.push_back(layer);
+        REQUIRE(printed.size() >= 3);
+        const SupportLayer &tip = *printed[0];
+        const SupportLayer &root = *printed[1];
+        CHECK(tip.bottom_z() == Approx(2.));
+        CHECK(tip.print_z == Approx(root.bottom_z()));
+        CHECK_FALSE(tip.support_path_starts.empty());
+        CHECK_FALSE(root.support_path_starts.empty());
+        CHECK(printed[2]->support_path_starts.empty());
+
+        Polylines patch;
+        tip.support_fills.collect_polylines(patch);
+        REQUIRE_FALSE(patch.empty());
+        for (const auto *entity : tip.support_fills.entities) {
+            const auto *path = dynamic_cast<const ExtrusionPath *>(entity);
+            REQUIRE(path);
+            CHECK(tip.print_z - path->height == Approx(2.));
+        }
+        const auto footprint = root.support_fills.polygons_covered_by_width();
+        CHECK(diff_pl(patch, footprint).empty());
+        CHECK_FALSE(diff(footprint, tip.support_fills.polygons_covered_by_width()).empty());
+    }
+    SECTION("an existing contact only needs motion limits on the root") {
+        config.set_deserialize_strict({{"support_type", "tree(auto)"}, {"support_style", "tree_slim"},
+            {"independent_support_layer_height", "1"}, {"support_interface_filament", "1"}});
+        Print print;
+        slice(print);
+        size_t starts = 0;
+        for (const SupportLayer *layer : print.get_object(0)->support_layers()) {
+            if (layer->support_fills.empty())
+                continue;
+            if (starts == 0) {
+                CHECK(layer->bottom_z() <= 2. + EPSILON);
+                CHECK_FALSE(layer->support_path_starts.empty());
+            } else
+                CHECK(layer->support_path_starts.empty());
+            ++starts;
+        }
+        CHECK(starts > 1);
+    }
 }

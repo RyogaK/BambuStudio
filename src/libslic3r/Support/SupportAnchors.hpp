@@ -55,6 +55,7 @@ public:
     static constexpr double max_rim_radius = 2.5;
     static Polygon disk(const Point &point, double radius);
 
+    static void anchor_support_roots(PrintObject &object);
     void prepare(const PrintObject &object, const SupportParameters &params);
     size_t size() const { return m_printed_slices.size(); }
     bool trimmed(size_t id) const { return bool(m_printed_slices[id]); }

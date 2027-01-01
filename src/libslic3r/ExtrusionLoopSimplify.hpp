@@ -6,8 +6,7 @@
 
 namespace Slic3r {
 
-// Support planning and final wall simplification must agree on the vertices
-// that can be used for an exact seam split.
+// Apply the same simplification to all paths in a loop, preserving role boundaries.
 inline void simplify_extrusion_loop(ExtrusionLoop &loop, const PrintConfig &config)
 {
     const double resolution = scaled<double>(config.resolution.value);

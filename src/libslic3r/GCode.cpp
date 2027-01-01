@@ -6576,7 +6576,11 @@ AnchoredStart anchored_start(const FullPrintConfig &config, const Layer *layer, 
                              const ExtrusionEntity &entity, bool anchored)
 {
     if (!config.support_anchor_small_islands || (!config.support_anchor_limit_speed && !config.support_anchor_limit_acceleration) ||
-        !layer || !layer->lower_layer)
+        !layer)
+        return {false, false, nullptr};
+    if (is_support(entity.role()))
+        return {anchored, false, nullptr};
+    if (!layer->lower_layer)
         return {false, false, nullptr};
     // A thin wall can start outside its slice. The unassigned print group
     // can contain several islands, so resolve motion per extrusion there.
@@ -6593,12 +6597,15 @@ AnchoredStart anchored_start(const FullPrintConfig &config, const Layer *layer, 
     return {floating.value_or(false), anchored, &layer->lower_layer->lslices, &layer->lower_layer->lslices_bboxes};
 }
 
-bool anchored_endpoint(const Layer *layer, const ExtrusionPath &path)
+bool anchored_endpoint(const Layer *layer, const ExtrusionEntity &path)
 {
-    if (!layer || layer->support_path_starts.empty() ||
-        !(is_perimeter(path.role()) || (is_infill(path.role()) && path.role() != erIroning) || path.role() == erGapFill))
+    if (!layer || layer->support_path_starts.empty())
         return false;
     const auto &starts = layer->support_path_starts;
+    if (is_support(path.role()))
+        return path.role() != erSupportIroning && std::binary_search(starts.begin(), starts.end(), path.first_point());
+    if (!(is_perimeter(path.role()) || (is_infill(path.role()) && path.role() != erIroning) || path.role() == erGapFill))
+        return false;
     return std::find(starts.begin(), starts.end(), path.first_point()) != starts.end();
 }
 
@@ -6619,7 +6626,7 @@ std::string GCode::extrude_loop(ExtrusionLoop loop, std::string description, dou
     // or randomize if requested
     Point last_pos = this->last_pos();
     bool  satisfy_scarf_seam_angle_threshold = false;
-    bool  anchored = false;
+    bool  anchored = is_support(loop.role()) && anchored_endpoint(m_layer, loop);
     if (!m_config.spiral_mode && description == "perimeter") {
         assert(m_layer != nullptr);
         bool is_outer_wall_first = m_config.wall_sequence == WallSequence::OuterInner;

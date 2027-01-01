@@ -6609,11 +6609,11 @@ void PrintConfigDef::init_fff_params()
     def->label = L("Anchor unsupported paths");
     def->category = L("Support");
     def->tooltip = L("Check islands, open path ends and tight turns on every layer with automatic normal or tree support. "
-                     "Small support tips touch the model directly, overriding the top Z distance only at those points. "
+                     "Local contacts join the model and support through interface layers and Z gaps in either direction. "
                      "Multiple colors of one material type are supported. Use a matching support base or automatic selection with one material type. "
                      "Anchored walls start on a tip even if a seam is painted. Scarf seams are skipped on these walls. "
                      "Contact can transfer color, leave marks and require cutting. "
-                     "First layer speed and acceleration limits can apply to every wall and fill of a new floating island.");
+                     "First layer speed and acceleration limits can apply to floating islands and supports starting on the model.");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
 
@@ -6622,7 +6622,7 @@ void PrintConfigDef::init_fff_params()
     def->category = L("Support");
     def->tooltip = L("Limit all walls and infill on the first layer of each floating island to the first layer speed. "
                      "On an existing island, limit only an anchored start up to the lower model boundary. "
-                     "Slower moves keep their speed. Support printing speeds do not change.");
+                     "On the model, limit the first support layer and the first base layer above a separate interface. Slower moves keep their speed.");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(true));
 
@@ -6631,7 +6631,7 @@ void PrintConfigDef::init_fff_params()
     def->category = L("Support");
     def->tooltip = L("Limit all walls and infill on the first layer of each floating island to the first layer acceleration. "
                      "On an existing island, limit only an anchored start up to the lower model boundary. "
-                     "Lower limits still apply. Requires acceleration control.");
+                     "On the model, limit the first support layer and the first base layer above a separate interface. Lower limits still apply. Requires acceleration control.");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(true));
 

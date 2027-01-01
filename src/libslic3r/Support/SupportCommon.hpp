@@ -21,6 +21,25 @@ namespace Slic3r {
 class PrintObject;
 class SupportLayer;
 
+Polygons collect_region_slices_by_type(const Layer &layer, SurfaceType surface_type);
+
+// The model and support may use different Z grids. Include the local
+// object layer beneath the gap and walk down by height, not layer count.
+// The caller sets the last Z that can already carry this support.
+template<class Visit>
+void for_each_model_layer_below_support(const PrintObject &object, coordf_t bottom_z, coordf_t highest_model_z, const Visit &visit)
+{
+    const auto layers = object.layers();
+    auto it = std::upper_bound(layers.begin(), layers.end(), highest_model_z,
+                               [](coordf_t z, const Layer *layer) { return z < layer->print_z; });
+    if (it == layers.begin())
+        return;
+    const coordf_t gap = std::max(0., object.slicing_parameters().gap_object_support);
+    const coordf_t lowest_z = bottom_z - gap - (*(it - 1))->height;
+    while (it != layers.begin() && (*--it)->print_z >= lowest_z - EPSILON)
+        visit(**it);
+}
+
 // BBS multi-diameter: the XY the merged bands occupy on object layer layer_idx. A band is extruded with its
 // retained footprint from the band bottom up, so on its lower layers it occupies XY their lslices do not
 // hold. Only patches spanning the layer count: marker copies reach down to the band's planned floor, below a
