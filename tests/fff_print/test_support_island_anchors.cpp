@@ -209,6 +209,33 @@ TEST_CASE("Automatic supports anchor unsupported extrusion paths", "[SupportIsla
     }
 }
 
+TEST_CASE("A post inside a loop need not touch its first wall", "[SupportIslandAnchor]")
+{
+    DynamicPrintConfig config = anchor_config();
+    config.set_deserialize_strict({{"wall_loops", "1"}});
+    Model model;
+    ModelObject *object = model.add_object();
+    auto post = make_cube(1., 1., 6.);
+    post.translate(2.5f, 2.5f, 0.f);
+    object->add_volume(std::move(post));
+    auto top = make_cube(6., 6., 0.2);
+    top.translate(0.f, 0.f, 6.f);
+    object->add_volume(std::move(top));
+    object->add_instance()->set_offset(Vec3d(80., 80., 0.));
+    object->ensure_on_bed();
+    Print print;
+    print.auto_assign_extruders(object);
+    print.apply(model, config);
+    print.set_status_silent();
+    print.set_no_check_flag(true);
+    print.process();
+    const PrintObject &part = *print.get_object(0);
+    const Layer &layer = *part.layers().back();
+    REQUIRE(layer.lslices.size() == 1);
+    REQUIRE(layer.lslices.front().overlaps(layer.lower_layer->lslices.front()));
+    REQUIRE_FALSE(layer.support_island_anchors.empty());
+}
+
 TEST_CASE("A short rounded reversal needs one contact across several vertices", "[SupportIslandAnchor]")
 {
     const double width = scale_(0.42);

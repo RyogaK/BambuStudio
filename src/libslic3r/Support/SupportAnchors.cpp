@@ -429,8 +429,9 @@ Polygons IslandAnchors::collect(const Layer &layer, const SupportParameters &par
                 break;
             }
         }
-        if (floating)
-            if (const auto *loop = first_wall(layer, island))
+        // An island can rest on a post inside a completely unsupported first wall.
+        if (const auto *loop = first_wall(layer, island))
+            if (floating || (!Geometry::contains(lower, loop->first_point()) && intersection(lower, loop->polygons_covered_by_width()).empty()))
                 isolated.push_back(loop);
     }
 
