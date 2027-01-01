@@ -36,6 +36,7 @@ namespace Slic3r {
 
 // Forward declarations.
 class GCode;
+class AnchoredStart;
 
 namespace { struct Item; }
 struct PrintInstance;
@@ -455,6 +456,7 @@ private:
 
         struct Island
         {
+            std::optional<bool> floating;
             struct Region {
             	// Non-owned references to LayerRegion::perimeters::entities
             	// std::vector<const ExtrusionEntity*> would be better here, but there is no way in C++ to convert from std::vector<T*> std::vector<const T*> without copying.
@@ -598,6 +600,7 @@ private:
     // Current layer processed. In sequential printing mode, only a single copy will be printed.
     // In non-sequential mode, all its copies will be printed.
     const Layer*                        m_layer;
+    std::optional<bool>                 m_floating_island = false;
     // m_layer is an object layer and it is being printed over raft surface.
     bool                                m_object_layer_over_raft;
     //double                              m_volumetric_speed;
@@ -703,7 +706,7 @@ private:
     void update_layer_related_config(int layer_id);
 
     double calc_max_volumetric_speed(const double layer_height, const double line_width, const std::string co_str);
-    std::string _extrude(const ExtrusionPath &path, std::string description = "", double speed = -1, bool set_holes_and_compensation_speed = false, bool is_first_slope = false);
+    std::string _extrude(const ExtrusionPath &path, std::string description = "", double speed = -1, bool set_holes_and_compensation_speed = false, AnchoredStart *start = nullptr);
     ExtrusionPaths set_speed_transition(std::vector<ExtrusionPaths> &paths);
     void split_and_mapping_speed(double other_path_v, double final_v, ExtrusionPaths &this_path, double max_smooth_length, ExtrusionPaths &interpolated_paths, bool split_from_left = true);
     bool is_enable_overhang_speed();

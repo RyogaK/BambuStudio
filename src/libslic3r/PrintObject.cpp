@@ -8,6 +8,7 @@
 #include "I18N.hpp"
 #include "Layer.hpp"
 #include "MutablePolygon.hpp"
+#include "Support/SupportAnchors.hpp"
 #include "Support/SupportMaterial.hpp"
 #include "Support/TreeSupport.hpp"
 #include "Surface.hpp"
@@ -1511,6 +1512,10 @@ void PrintObject::clear_support_layers()
             delete l;
         m_support_layers.clear();
         for (auto l : m_layers) {
+            l->support_island_anchors.clear();
+            l->support_path_starts.clear();
+            l->floating_islands.clear();
+            l->anchor_lower_slices.reset();
             l->sharp_tails.clear();
             l->sharp_tails_height.clear();
             l->cantilevers.clear();
@@ -1650,6 +1655,8 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "support_on_build_plate_only"
             || opt_key == "support_critical_regions_only"
             || opt_key == "support_remove_small_overhang"
+            || opt_key == "support_anchor_small_islands"
+            || ((opt_key == "seam_position" || opt_key == "seam_gap") && m_config.support_anchor_small_islands)
             || opt_key == "enforce_support_layers"
             || opt_key == "support_filament"
             || opt_key == "support_line_width"
@@ -1836,6 +1843,8 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "role_base_wipe_speed"
             || opt_key == "support_speed"
             || opt_key == "support_interface_speed"
+            || opt_key == "support_anchor_limit_speed"
+            || opt_key == "support_anchor_limit_acceleration"
             || opt_key == "smooth_speed_discontinuity_area"
             || opt_key == "smooth_coefficient"
             || opt_key == "overhang_1_4_speed"
@@ -1902,9 +1911,9 @@ bool PrintObject::invalidate_step(PrintObjectStep step)
         invalidated |= m_print->invalidate_steps({ psSkirtBrim });
         m_slicing_params.valid = false;
     }
-    // BBS multi-diameter: the support merge plan reads which filaments the walls and fills of each layer extrude.
+    // Island anchors depend on the wall paths. The multi-diameter merge plan also reads fill extruders.
     if ((step == posPerimeters || step == posPrepareInfill || step == posInfill) &&
-        multi_nozzle_diameter_mode_enabled(m_print->full_print_config()))
+        (m_config.support_anchor_small_islands || multi_nozzle_diameter_mode_enabled(m_print->full_print_config())))
         invalidated |= this->invalidate_step(posSupportMaterial);
 
     // Wipe tower depends on the ordering of extruders, which in turn depends on everything.
@@ -6100,6 +6109,7 @@ void PrintObject::_generate_support_material()
         PrintObjectSupportMaterial support_material(this, m_slicing_params);
         support_material.generate(*this);
     }
+    IslandAnchors::anchor_support_roots(*this);
 
     // BBS multi-diameter: pin the raft layers to the filament the raft was sized for, so ToolOrdering and the
     // G-code export print them with it instead of whatever "don't care" filament is active.

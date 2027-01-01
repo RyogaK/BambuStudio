@@ -1302,6 +1302,13 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
 
     // BBS
     std::vector <unsigned int> used_filaments = this->extruders(true);
+    const auto automatic_anchors = [](const PrintObject *object) {
+        const auto &cfg = object->config();
+        return cfg.support_anchor_small_islands && cfg.enable_support && is_auto(cfg.support_type) && cfg.support_filament == 0;
+    };
+    // A dedicated interface can become a model filament without changing the plate's set of tools.
+    const bool track_model_filaments = std::any_of(m_objects.begin(), m_objects.end(), automatic_anchors);
+    const auto model_filaments = track_model_filaments ? this->object_extruders() : std::vector<unsigned int>{};
 
     std::unordered_set <unsigned int> used_filament_set(used_filaments.begin(), used_filaments.end());
 
@@ -1740,6 +1747,10 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
             const CustomGCode::Info &old_custom_gcodes = m_model.get_curr_plate_custom_gcodes();
             const bool tool_changes_differ = num_extruders > 1 &&
                 custom_per_printz_gcodes_tool_changes_differ(old_custom_gcodes.gcodes, new_custom_gcodes.gcodes);
+            if (tool_changes_differ || old_custom_gcodes.mode != new_custom_gcodes.mode)
+                for (PrintObject *object : m_objects)
+                    if (object->config().support_anchor_small_islands)
+                        update_apply_status(object->invalidate_step(posSupportMaterial));
             update_apply_status(num_extruders_changed ||
                 // Tool change G-codes are applied as color changes for a single extruder printer, no need to invalidate tool ordering.
                 //FIXME The tool ordering may be invalidated unnecessarily if the custom_gcode_per_print_z.mode is not applicable
@@ -2058,8 +2069,13 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
     }
 
     //BBS: check the config again
-    int new_used_filaments = this->extruders(true).size();
-    t_config_option_keys new_changed_keys   = new_full_config.normalize_fdm_2(objects().size(), new_used_filaments, &changed_keys_ori_values);
+    const auto new_used_filaments = this->extruders(true);
+    // Another object can change the material available to an automatic base.
+    if (track_model_filaments && (used_filaments != new_used_filaments || model_filaments != this->object_extruders()))
+        for (PrintObject *object : m_objects)
+            if (automatic_anchors(object))
+                update_apply_status(object->invalidate_step(posSupportMaterial));
+    t_config_option_keys new_changed_keys   = new_full_config.normalize_fdm_2(objects().size(), new_used_filaments.size(), &changed_keys_ori_values);
     if (new_changed_keys.size() > 0) {
         BOOST_LOG_TRIVIAL(info) << boost::format("got new_changed_keys, size=%1%")%new_changed_keys.size();
         for (int i = 0; i < new_changed_keys.size(); i++)

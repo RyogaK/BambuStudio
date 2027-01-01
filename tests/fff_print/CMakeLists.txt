@@ -79,3 +79,14 @@ endif()
 set_property(TARGET filament_group_capacity_tests PROPERTY FOLDER "tests")
 # test_data.cpp brings in its own [test_data] cases; run only this target's tests.
 add_test(filament_group_capacity_tests filament_group_capacity_tests "[FilamentGroupCapacity]" ${CATCH_EXTRA_ARGS})
+
+add_executable(support_island_anchor_tests
+    fff_print_tests.cpp
+    test_support_island_anchors.cpp
+)
+target_link_libraries(support_island_anchor_tests test_common libslic3r libcurl OpenSSL::SSL OpenSSL::Crypto)
+if (APPLE)
+    target_link_options(support_island_anchor_tests PRIVATE -Wl,-dead_strip)
+endif()
+set_property(TARGET support_island_anchor_tests PROPERTY FOLDER "tests")
+add_test(NAME support_island_anchor_tests COMMAND support_island_anchor_tests "[SupportIslandAnchor]" ${CATCH_EXTRA_ARGS})

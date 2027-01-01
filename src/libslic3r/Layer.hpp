@@ -169,6 +169,14 @@ public:
     coordf_t            bottom_z() const { return this->print_z - this->height; }
 
     // BBS
+    // First-wall locations with a verified, continuous support base through the interface.
+    Points                      support_island_anchors;
+    // Open paths can be reversed when ordered. Keep both supported ends separate from pinned seams.
+    Points                      support_path_starts;
+    // Indexed like lslices, shared by all perimeter and fill regions of an island.
+    std::vector<bool>           floating_islands;
+    // Only set when support planning excluded unprinted lower outlines.
+    std::shared_ptr<const ExPolygons> anchor_lower_slices;
     mutable ExPolygons          sharp_tails;
     mutable ExPolygons          cantilevers;
     mutable std::vector<float>  sharp_tails_height;
