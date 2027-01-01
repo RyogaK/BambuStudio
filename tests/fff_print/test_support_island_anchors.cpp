@@ -625,6 +625,32 @@ TEST_CASE("An island starts on a continuous run of support", "[SupportIslandAnch
     wall.seams = {{late, late}, {early, early}};
     ExPolygons lower{ExPolygon(rect(0., -0.2, 4., 0.2))};
     const double gap = scale_(0.06);
+    SECTION("reuse leaves the seam free only when the entire loop is supported") {
+        Model model;
+        auto *object = model.add_object();
+        object->add_volume(make_cube(2., 2., 1.));
+        object->add_instance();
+        Print print;
+        print.apply(model, anchor_config());
+        REQUIRE(print.objects().size() == 1);
+        Layer *layer = print.get_object(0)->add_layer(0, 0.2, 0.2, 0.1);
+        wall.closed = true;
+        auto starts = [&](const Polygons &paths) {
+            layer->support_island_anchors.clear();
+            IslandAnchorLayer sites;
+            sites.walls.push_back(wall);
+            sites.reuse_contacts(*layer, paths);
+            return layer->support_island_anchors;
+        };
+
+        // Both remaining candidates land on the strip, but the far wall does not.
+        CHECK(starts(to_polygons(lower)) == Points{early});
+        Polygons base{rect(-1., -1., 5., 3.)};
+        CHECK(starts(base).empty());
+        base.push_back(rect(3.8, 0.5, 4.2, 1.5));
+        base.back().make_clockwise();
+        CHECK(starts(base) == Points{early});
+    }
     SECTION("prefer a longer supported run over the first matching vertex") {
         REQUIRE(wall.supported_seam(lower, gap) == early);
     }
