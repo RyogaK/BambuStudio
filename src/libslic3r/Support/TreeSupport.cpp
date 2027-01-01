@@ -7019,9 +7019,6 @@ static bool place_contact_rim(const Point &contact, const Vec2d &outward, double
 
 Polygons TreeSupport::insert_anchor_points(size_t id, double scaled_tip_radius, size_t depth, const InsertTip &insert)
 {
-    if (m_slicing_params.gap_support_object <= EPSILON && m_support_params.has_top_contacts && m_support_params.can_merge_support_regions &&
-        m_object_config->support_interface_spacing.value <= EPSILON)
-        return {};
     auto &sites = m_anchor_sites[id];
     const Layer &layer = *m_object->get_layer(id);
     const double width = m_support_params.support_material_flow.scaled_width();
