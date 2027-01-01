@@ -505,10 +505,10 @@ struct AnchorStack {
     }
 };
 
-// A matching filament at zero gap may already carry the start. Fill just
-// the contact layers, copying their regions because the fillers merge them.
-SupportLayerPtrs check_direct_contacts(PrintObject &object, IslandAnchorLayers &anchors, const SupportParameters &params,
-                                       const AnchorStack &stack)
+// At zero gap a wall may already land on a line of the same filament.
+// Probe only its contact heights. The final pass needs the complete stack
+// to account for neighboring layers.
+void reuse_support_paths(PrintObject &object, IslandAnchorLayers &anchors, SupportParameters params, const AnchorStack &stack)
 {
     SupportLayerPtrs contacts;
     for (size_t id = 1; id < anchors.size(); ++id)
@@ -516,8 +516,9 @@ SupportLayerPtrs check_direct_contacts(PrintObject &object, IslandAnchorLayers &
             if (auto *layer = object.get_support_layer_at_printz(object.get_layer(id)->bottom_z(), EPSILON))
                 contacts.push_back(layer);
     if (contacts.empty())
-        return {};
+        return;
 
+    // The fill generator merges regions in place.
     SupportGeneratorLayerStorage scratch;
     auto copy_at_heights = [&](const SupportGeneratorLayersPtr &layers) {
         SupportGeneratorLayersPtr copies;
@@ -539,6 +540,8 @@ SupportLayerPtrs check_direct_contacts(PrintObject &object, IslandAnchorLayers &
         }
         return copies;
     };
+    // Ironing smooths existing material and cannot support a start over a gap.
+    params.enable_support_ironing = false;
     generate_support_toolpaths(contacts, object.config(), params, object.slicing_parameters(), {},
                                copy_at_heights(stack.bottom_contacts), copy_at_heights(stack.contacts),
                                copy_at_heights(stack.bases), copy_at_heights(stack.interfaces), copy_at_heights(stack.transitions));
@@ -553,40 +556,9 @@ SupportLayerPtrs check_direct_contacts(PrintObject &object, IslandAnchorLayers &
         Polygons paths;
         support->support_fills.polygons_covered_by_width(paths, 0.f);
         anchors[id].reuse_contacts(*layer, paths);
+        support->support_fills.clear();
+        support->support_islands.clear();
     }
-    return contacts;
-}
-
-// A changed region or an overlapping slab requires fresh paths. Ironing
-// depends on the neighboring layer and always uses the full layer sequence.
-SupportLayerPtrs remaining_layers(const SupportLayerPtrs &layers, const SupportLayerPtrs &filled, const AnchorStack &stack, bool ironing)
-{
-    SupportLayerPtrs pending = layers;
-    for (SupportLayer *filled_layer : filled) {
-        auto &layer = *filled_layer;
-        const size_t i = layer.id();
-        auto it = at_height(stack.transitions, layer.print_z);
-        const bool modified = it != stack.transitions.end() && (*it)->print_z <= layer.print_z + EPSILON &&
-                              !(*it)->anchor_polygons.empty();
-        bool overlaps_lower = false;
-        if (i > 0)
-            for (auto *source : {&stack.bottom_contacts, &stack.contacts, &stack.bases, &stack.interfaces, &stack.transitions}) {
-                auto at = at_height(*source, layer.print_z);
-                if (at != source->end() && (*at)->print_z <= layer.print_z + EPSILON &&
-                    (*at)->bottom_print_z() < layers[i - 1]->print_z - EPSILON) {
-                    overlaps_lower = true;
-                    break;
-                }
-            }
-        if (!ironing && !modified && !overlaps_lower)
-            pending[i] = nullptr;
-        else {
-            layer.support_fills.clear();
-            layer.support_islands.clear();
-        }
-    }
-    pending.erase(std::remove(pending.begin(), pending.end(), nullptr), pending.end());
-    return pending;
 }
 
 void install_island_anchors(PrintObject &object, const IslandAnchorLayers &anchors, const SupportParameters &params,
@@ -840,13 +812,11 @@ void PrintObjectSupportMaterial::generate(PrintObject &object)
     // Generate the actual toolpaths and save them into each layer.
     const long long support_toolpath_begin_time = Slic3r::Utils::get_current_milliseconds_time_monotonic();
     // Direct contacts require no new Z levels. Check the ordinary fill first.
-    SupportLayerPtrs pending;
     if (direct_contact) {
-        auto filled = check_direct_contacts(object, anchors, m_support_params, stack);
+        reuse_support_paths(object, anchors, m_support_params, stack);
         install_island_anchors(object, anchors, m_support_params, stack);
-        pending = remaining_layers(object.support_layers(), filled, stack, m_support_params.enable_support_ironing);
     }
-    generate_support_toolpaths(direct_contact ? pending : object.support_layers(), *m_object_config, m_support_params, m_slicing_params,
+    generate_support_toolpaths(object.support_layers(), *m_object_config, m_support_params, m_slicing_params,
                                raft_layers, bottom_contacts, top_contacts, intermediate_layers, interface_layers, base_interface_layers);
     object.support_stage_times().toolpath_generate +=
         Slic3r::Utils::get_current_milliseconds_time_monotonic() - support_toolpath_begin_time;
