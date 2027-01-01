@@ -321,29 +321,6 @@ std::optional<Point> partial_model_contact(const ExtrusionLoop &loop, const Laye
     return best->point;
 }
 
-// Aim towards the nearest exterior edge, even if the first wall is an
-// inner perimeter. The branch centre must be outside the island. Keep the
-// hole open, and do not enlarge a tip to reach deep into a wide part.
-bool place_tree_contact(IslandAnchorWall::Candidate &tip, const Layer &layer, const ExPolygons &lower, double width)
-{
-    const auto island = std::find_if(layer.lslices.begin(), layer.lslices.end(),
-                                     [&](const ExPolygon &poly) { return poly.contains(tip.seam); });
-    if (island == layer.lslices.end() ||
-        std::any_of(lower.begin(), lower.end(), [&](const ExPolygon &p) { return p.contains(tip.seam); }))
-        return false;
-    const Point edge = tip.seam.projection_onto(island->contour);
-    const Vec2d out = (edge - tip.seam).cast<double>();
-    const double distance = out.norm();
-    const auto &cfg = layer.object()->config();
-    const double nominal = 0.5 * (scale_(std::min(cfg.tree_support_tip_diameter.value, cfg.tree_support_branch_diameter.value)) - width);
-    const double limit = IslandAnchors::max_rim_radius * width;
-    const double radius = std::max({width, std::min(nominal, limit), distance + 0.4 * width});
-    if (distance < 1. || radius > limit)
-        return false;
-    tip.center = tip.seam + (out * (radius / distance)).cast<coord_t>();
-    return !island->contour.contains(tip.center);
-}
-
 } // namespace
 
 // A thin tip can exist in several mesh slices before its first extrusion. Keep those
@@ -453,8 +430,9 @@ Polygons IslandAnchors::collect(const Layer &layer, const SupportParameters &par
             }
         }
         sites.floating_islands.push_back(floating);
-        if (floating)
-            if (const auto *loop = first_wall(layer, island))
+        // An island can rest on a post inside a completely unsupported first wall.
+        if (const auto *loop = first_wall(layer, island))
+            if (floating || (!Geometry::contains(lower, loop->first_point()) && intersection(lower, loop->polygons_covered_by_width()).empty()))
                 isolated.push_back(loop);
     }
 
@@ -473,7 +451,6 @@ Polygons IslandAnchors::collect(const Layer &layer, const SupportParameters &par
         if (line.points.size() < 2)
             return;
         auto wall = IslandAnchorWall::from_path(line, entity.is_loop() && !filling, width);
-        wall.infill = filling;
         if (wall.closed && std::find(isolated.begin(), isolated.end(), &entity) != isolated.end()) {
             // Use the unmodified wall to seed the supports. Rank starts on
             // a copy with the same simplification and direction as the G-code.
@@ -493,15 +470,14 @@ Polygons IslandAnchors::collect(const Layer &layer, const SupportParameters &par
             }
         }
         auto footprint_for = [&](const IslandAnchorWall::Candidate &tip) {
-            const double radius = tree ? (tip.center - tip.seam).cast<double>().norm() + 0.5 * width : stem_radius * width;
-            return disk(tip.center, radius);
+            return tree ? disk(tip.seam, 0.5 * width) : disk(tip.center, stem_radius * width);
         };
         auto blocked = [&](const IslandAnchorWall::Candidate &tip) {
-            if (std::any_of(lower.begin(), lower.end(), [&](const auto &poly) { return poly.contains(tip.center); }))
+            if (Geometry::contains(lower, tree ? tip.seam : tip.center))
                 return true;
             const Polygons footprint{footprint_for(tip)};
             if (!intersection(lower, footprint).empty() ||
-                (!blockers.empty() && !intersection(footprint, blockers[id]).empty()) ||
+                (id < blockers.size() && !intersection(footprint, blockers[id]).empty()) ||
                 (!buildplate_covered.empty() && !intersection(footprint, buildplate_covered[id]).empty()))
                 return true;
             if (filling && walls_first && !intersection_pl(walls, footprint).empty())
@@ -511,30 +487,9 @@ Polygons IslandAnchors::collect(const Layer &layer, const SupportParameters &par
         auto &seams = wall.seams;
         auto &points = wall.points;
         for (auto *candidates : {&seams, &points}) {
-            auto dst = candidates->begin();
-            for (auto &tip : *candidates) {
-                if (tree && !place_tree_contact(tip, layer, lower, width))
-                    continue;
-                if (blocked(tip)) {
-                    // A blocked outward normal does not rule out a tip coming
-                    // from the side. Only defer wall contacts, never infill.
-                    if (!tree || filling || !buildplate_covered.empty())
-                        continue;
-                    const Polygons core{disk(tip.seam, 0.5 * width)};
-                    if (!intersection(lower, core).empty() ||
-                        (!blockers.empty() && !intersection(core, blockers[id]).empty()))
-                        continue;
-                    tip.needs_rotation = true;
-                }
-                *dst++ = tip;
-            }
-            candidates->erase(dst, candidates->end());
+            candidates->erase(std::remove_if(candidates->begin(), candidates->end(), blocked), candidates->end());
         }
-        // Keep a real model contact if all nominal tips are blocked.
-        // A speculative direction must not suppress this fallback.
-        const auto deferred = [](const auto &candidate) { return candidate.needs_rotation; };
-        if (wall.closed && line.length() <= 2. * width && std::all_of(points.begin(), points.end(), deferred) &&
-            std::all_of(seams.begin(), seams.end(), deferred)) {
+        if (wall.closed && line.length() <= 2. * width && points.empty() && seams.empty()) {
             const auto loop = printable_loop(static_cast<const ExtrusionLoop &>(entity), layer.object()->print()->config());
             if (auto start = partial_model_contact(loop, *layer.lower_layer)) {
                 sites.model_seams.push_back(*start);
@@ -561,7 +516,7 @@ Polygons IslandAnchors::collect(const Layer &layer, const SupportParameters &par
     for (const LayerRegion *region : layer.regions())
         visit(visit, region->fills, true);
     if (tree) {
-        if (!sites.walls.empty() && !blockers.empty())
+        if (id < blockers.size())
             sites.keep_out = blockers[id];
     } else if (!new_contacts.empty()) {
         const double floor = layer.bottom_z() - layer.object()->slicing_parameters().gap_support_object;
