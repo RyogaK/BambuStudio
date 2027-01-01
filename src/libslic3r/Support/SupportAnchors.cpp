@@ -353,10 +353,11 @@ void IslandAnchors::prepare(const PrintObject &object, const SupportParameters &
     const double width = params.support_material_flow.scaled_width();
     const double limit = discarded_loop_limit(object);
     m_printed_slices.resize(object.layer_count());
-    for (const Layer *layer : object.layers()) {
+    Points turns;
+    for (size_t layer_id = object.layer_count(); layer_id > 0; --layer_id) {
+        const Layer *layer = object.get_layer(layer_id - 1);
         if (object.print()->canceled())
             return;
-        Points turns;
         if (layer->upper_layer) {
             // A turn can belong to any wall, independently of the first seam.
             Polylines walls;
@@ -420,6 +421,14 @@ void IslandAnchors::prepare(const PrintObject &object, const SupportParameters &
             if (printed)
                 printed->push_back(island);
         }
+
+        // Follow a taper only while the model has an outline but no extrusion at the turn.
+        if (!printed)
+            turns.clear();
+        else
+            turns.erase(std::remove_if(turns.begin(), turns.end(), [&](const Point &p) {
+                return !Geometry::contains(layer->lslices, p) || Geometry::contains(*printed, p);
+            }), turns.end());
     }
 }
 

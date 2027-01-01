@@ -586,7 +586,7 @@ TEST_CASE("Only unprinted outlines below a wall contact leave room for support",
 
     Model model;
     auto *object = model.add_object();
-    object->add_volume(make_cube(extension ? 8. : 1., extension ? 4. : 1., 0.4));
+    object->add_volume(make_cube(extension ? 8. : 1., extension ? 4. : 1., 0.8));
     object->add_instance()->set_offset(Vec3d(80., 80., 0.));
     Print print;
     print.auto_assign_extruders(object);
@@ -596,18 +596,20 @@ TEST_CASE("Only unprinted outlines below a wall contact leave room for support",
     print.process();
 
     PrintObject &part = *print.get_object(0);
-    REQUIRE(part.layer_count() == 2);
-    Layer &lower = *part.get_layer(0);
+    REQUIRE(part.layer_count() == 4);
+    Layer &lower = *part.get_layer(2);
     REQUIRE(lower.lslices.size() == 1);
     const Point center = get_extents(lower.lslices.front()).center();
     auto point = [&](double x, double y) -> Point { return center + Point::new_scale(x, y); };
-    auto *region = lower.get_region(0);
-    region->perimeters.clear();
-    region->thin_fills.clear();
-    region->fills.clear();
     ExtrusionPath path(erExternalPerimeter, 0.08, 0.42f, 0.2f);
     path.polyline.points = {point(-0.1, 0.), point(0.1, 0.)};
-    region->perimeters.append(path);
+    for (Layer *layer : {&lower, lower.lower_layer}) {
+        auto *region = layer->get_region(0);
+        region->perimeters.clear();
+        region->thin_fills.clear();
+        region->fills.clear();
+        region->perimeters.append(path);
+    }
     auto &above = lower.upper_layer->get_region(0)->perimeters;
     above.clear();
     if (extension) {
@@ -629,6 +631,8 @@ TEST_CASE("Only unprinted outlines below a wall contact leave room for support",
     if (extension) {
         CHECK(Geometry::contains(lower.lslices, point(3., 0.)));
         CHECK_FALSE(Geometry::contains(obstacles, point(3., 0.)));
+        CHECK_FALSE(Geometry::contains(anchors.slices(*lower.lower_layer), point(3., 0.)));
+        CHECK(Geometry::contains(anchors.slices(*part.get_layer(0)), point(3., 0.)));
     } else
         CHECK(diff_ex(lower.lslices, obstacles).empty());
 }
