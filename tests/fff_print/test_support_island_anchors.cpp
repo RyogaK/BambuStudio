@@ -381,13 +381,18 @@ TEST_CASE("Automatic supports anchor unsupported extrusion paths", "[SupportIsla
                         const auto island = std::find_if(layer->lslices.begin(), layer->lslices.end(),
                                                          [&](const ExPolygon &p) { return p.contains(point); });
                         REQUIRE(island != layer->lslices.end());
-                        // Probe the hollow side of the printed wall, independently of tip placement.
+                        // Follow the actual path across the hollow tip. There must be a gap
+                        // outside the model before the far side of the same wall.
                         const Vec2d outward = (point.projection_onto(island->contour) - point).cast<double>();
                         REQUIRE(outward.norm() > 0.);
-                        const double radius = 0.5 * SupportParameters(part).support_material_flow.scaled_width();
-                        const Point interior = point.projection_onto(island->contour) + (outward.normalized() * radius).cast<coord_t>();
-                        CHECK_FALSE(island->contains(interior));
-                        CHECK_FALSE(Geometry::contains(shell, interior));
+                        const double extent = get_extents(line).size().cast<double>().norm();
+                        const Point far = point + (outward.normalized() * extent).cast<coord_t>();
+                        const auto gaps = diff_pl(Polyline{point, far}, shell);
+                        const auto hollow = std::find_if(gaps.begin(), gaps.end(), [&](const Polyline &gap) {
+                            return gap.first_point() != far && gap.last_point() != far;
+                        });
+                        REQUIRE(hollow != gaps.end());
+                        CHECK_FALSE(island->contains(Line(hollow->first_point(), hollow->last_point()).midpoint()));
                     }
                     const auto *lower = part.get_support_layer_at_printz(support->bottom_z(), EPSILON);
                     REQUIRE(lower != nullptr);
@@ -468,12 +473,24 @@ TEST_CASE("A post inside a loop need not touch its first wall", "[SupportIslandA
 {
     DynamicPrintConfig config = anchor_config();
     config.set_deserialize_strict({{"wall_loops", "1"}});
+    float post_size = 1.f;
+    SECTION("normal support") {}
+    SECTION("a tree can reach the wall without a regular overhang") {
+        post_size = 3.6f;
+        config.set_deserialize_strict({{"support_type", "tree(auto)"}, {"support_style", "tree_slim"},
+                                       {"support_threshold_angle", "5"}});
+    }
+    SECTION("a hollow tree tip can reach an inset first wall") {
+        config.set_deserialize_strict({{"support_type", "tree(auto)"}, {"support_style", "tree_slim"}, {"wall_loops", "3"},
+                                       {"wall_generator", "classic"}, {"inner_wall_line_width", "0.42"},
+                                       {"outer_wall_line_width", "0.42"}, {"support_line_width", "0.42"}});
+    }
     Model model;
     ModelObject *object = model.add_object();
-    auto post = make_cube(1., 1., 6.);
-    post.translate(2.5f, 2.5f, 0.f);
+    auto post = make_cube(post_size, post_size, 6.);
+    post.translate(3.f - 0.5f * post_size, 3.f - 0.5f * post_size, 0.f);
     object->add_volume(std::move(post));
-    auto top = make_cube(6., 6., 0.2);
+    auto top = make_cube(6., 6., 2.);
     top.translate(0.f, 0.f, 6.f);
     object->add_volume(std::move(top));
     object->add_instance()->set_offset(Vec3d(80., 80., 0.));
@@ -485,10 +502,20 @@ TEST_CASE("A post inside a loop need not touch its first wall", "[SupportIslandA
     print.set_no_check_flag(true);
     print.process();
     const PrintObject &part = *print.get_object(0);
-    const Layer &layer = *part.layers().back();
+    const Layer &layer = *part.get_layer(30);
     REQUIRE(layer.lslices.size() == 1);
     REQUIRE(layer.lslices.front().overlaps(layer.lower_layer->lslices.front()));
     REQUIRE_FALSE(layer.support_island_anchors.empty());
+    const Point start = layer.support_island_anchors.front();
+    const auto *support = part.get_support_layer_at_printz(layer.bottom_z(), EPSILON);
+    REQUIRE(support != nullptr);
+    Polygons tips;
+    const auto flat = support->support_fills.flatten();
+    const auto role = is_tree(part.config().support_type) ? erSupportMaterial : erSupportTransition;
+    for (const auto *path : flat.entities)
+        if (path->role() == role)
+            path->polygons_covered_by_width(tips, 0.f);
+    CHECK(Geometry::contains(union_ex(tips), start));
 }
 
 TEST_CASE("A short rounded reversal needs one contact across several vertices", "[SupportIslandAnchor]")
