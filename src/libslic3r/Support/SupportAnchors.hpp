@@ -16,16 +16,12 @@ struct IslandAnchorWall {
     struct Candidate {
         Point  seam, center;
         size_t path_index = 0;
-        // A blocked normal may be retried from the side, but must not
-        // influence seam choice unless the alternative fits.
-        bool   needs_rotation = false;
         bool   endpoint = false;
     };
     // A loop has one movable seam. Open ends and turns each need their own support.
     std::vector<Candidate> seams;
     std::vector<Candidate> points;
     bool closed = false;
-    bool infill = false;
     Polygon perimeter;
     double bead_width = 0.;
 
