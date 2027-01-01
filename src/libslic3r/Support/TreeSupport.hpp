@@ -426,7 +426,7 @@ public:
 
     const IslandAnchors &anchor_geometry() const { return m_anchors; }
     const IslandAnchorLayers &anchor_sites() const { return m_anchor_sites; }
-    using InsertTip = std::function<bool(const Point &, const Polygon &)>;
+    using InsertTip = std::function<bool(const Point &contact, const Point &center, const Polygon &tip)>;
     Polygons insert_anchor_points(size_t id, double scaled_tip_radius, size_t depth, const InsertTip &insert);
 
     SupportNode* create_node(const Point  position,
