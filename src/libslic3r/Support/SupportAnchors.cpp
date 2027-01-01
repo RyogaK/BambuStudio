@@ -636,8 +636,15 @@ void IslandAnchorLayer::reuse_contacts(Layer &layer, const Polygons &paths)
     auto covered = [&](const IslandAnchorWall::Candidate &p) {
         return std::any_of(printed.begin(), printed.end(), [&](const ExPolygon &poly) { return poly.contains(p.seam); });
     };
+    // Clearance can leave seam candidates on just one side of a loop.
+    // Leave the seam free only if the entire printable path has support.
+    auto fully_supported = [&](const Polygon &perimeter) {
+        return !perimeter.empty() && std::any_of(printed.begin(), printed.end(), [&](const ExPolygon &base) {
+            return base.contains(perimeter.first_point()) && base.contains(perimeter.split_at_first_point());
+        });
+    };
     for (auto &wall : walls) {
-        if (!wall.seams.empty() && std::all_of(wall.seams.begin(), wall.seams.end(), covered)) {
+        if (!wall.seams.empty() && fully_supported(wall.perimeter)) {
             wall.seams.clear();
             wall.closed = false;
         } else if (const auto start = wall.supported_seam(printed, gap, resolution)) {
