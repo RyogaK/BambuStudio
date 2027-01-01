@@ -236,6 +236,44 @@ TEST_CASE("A post inside a loop need not touch its first wall", "[SupportIslandA
     REQUIRE_FALSE(layer.support_island_anchors.empty());
 }
 
+TEST_CASE("An open extrusion protects the model around both ends below a turn", "[SupportIslandAnchor]")
+{
+    auto config = anchor_config();
+    config.set_deserialize_strict({{"support_line_width", "0.42"}});
+    Model model;
+    auto *object = model.add_object();
+    object->add_volume(make_cube(1., 1., 0.4));
+    object->add_instance()->set_offset(Vec3d(80., 80., 0.));
+    Print print;
+    print.auto_assign_extruders(object);
+    print.apply(model, config);
+    print.set_status_silent();
+    print.set_no_check_flag(true);
+    print.process();
+
+    PrintObject &part = *print.get_object(0);
+    REQUIRE(part.layer_count() == 2);
+    Layer &lower = *part.get_layer(0);
+    REQUIRE(lower.lslices.size() == 1);
+    const Point center = get_extents(lower.lslices.front()).center();
+    auto point = [&](double x, double y) -> Point { return center + Point::new_scale(x, y); };
+    auto *region = lower.get_region(0);
+    region->perimeters.clear();
+    region->thin_fills.clear();
+    region->fills.clear();
+    ExtrusionPath path(erExternalPerimeter, 0.08, 0.42f, 0.2f);
+    path.polyline.points = {point(-0.1, 0.), point(0.1, 0.)};
+    region->perimeters.append(path);
+    auto &above = lower.upper_layer->get_region(0)->perimeters;
+    above.clear();
+    path.polyline.points = {point(-0.1, -0.1), point(0.1, -0.1), point(0.1, 0.1), point(-0.1, 0.1), point(-0.1, -0.1)};
+    above.append(ExtrusionLoop(path));
+
+    IslandAnchors anchors;
+    anchors.prepare(part, SupportParameters(part));
+    CHECK(diff_ex(lower.lslices, anchors.slices(lower)).empty());
+}
+
 TEST_CASE("A short rounded reversal needs one contact across several vertices", "[SupportIslandAnchor]")
 {
     const double width = scale_(0.42);
