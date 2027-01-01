@@ -344,11 +344,15 @@ void IslandAnchors::prepare(const PrintObject &object, const SupportParameters &
         if (object.print()->canceled())
             return;
         Points turns;
-        if (layer->upper_layer)
-            for (const auto &next : layer->upper_layer->lslices)
-                if (const auto *loop = first_wall(*layer->upper_layer, next))
-                    for (const auto &point : IslandAnchorWall::from_path(loop->as_polyline(), true, width).points)
-                        turns.push_back(point.seam);
+        if (layer->upper_layer) {
+            // A turn can belong to any wall, independently of the first seam.
+            Polylines walls;
+            for (const LayerRegion *region : layer->upper_layer->regions())
+                collect_printed_walls(region->perimeters, limit, walls);
+            for (const Polyline &wall : walls)
+                for (const auto &point : IslandAnchorWall::from_path(wall, wall.is_closed(), width).points)
+                    turns.push_back(point.seam);
+        }
         std::optional<Polylines> paths;
         std::vector<BoundingBox> path_boxes;
         auto &printed = m_printed_slices[layer->id()];

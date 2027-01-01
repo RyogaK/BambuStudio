@@ -537,13 +537,17 @@ TEST_CASE("A post inside a loop need not touch its first wall", "[SupportIslandA
     CHECK(Geometry::contains(union_ex(tips), start));
 }
 
-TEST_CASE("An open extrusion protects the model around both ends below a turn", "[SupportIslandAnchor]")
+TEST_CASE("Only unprinted outlines below a wall contact leave room for support", "[SupportIslandAnchor]")
 {
     auto config = anchor_config();
     config.set_deserialize_strict({{"support_line_width", "0.42"}});
+    bool extension = false;
+    SECTION("an open extrusion protects both ends") {}
+    SECTION("an outer turn after an inner wall clears an unprinted extension") { extension = true; }
+
     Model model;
     auto *object = model.add_object();
-    object->add_volume(make_cube(1., 1., 0.4));
+    object->add_volume(make_cube(extension ? 8. : 1., extension ? 4. : 1., 0.4));
     object->add_instance()->set_offset(Vec3d(80., 80., 0.));
     Print print;
     print.auto_assign_extruders(object);
@@ -567,12 +571,27 @@ TEST_CASE("An open extrusion protects the model around both ends below a turn", 
     region->perimeters.append(path);
     auto &above = lower.upper_layer->get_region(0)->perimeters;
     above.clear();
-    path.polyline.points = {point(-0.1, -0.1), point(0.1, -0.1), point(0.1, 0.1), point(-0.1, 0.1), point(-0.1, -0.1)};
-    above.append(ExtrusionLoop(path));
+    if (extension) {
+        ExtrusionEntityCollection group;
+        path.polyline.points = {point(-2., -0.5), point(-1., -0.5), point(-1., 0.5), point(-2., 0.5), point(-2., -0.5)};
+        group.append(ExtrusionLoop(path));
+        path.polyline.points = {point(-3., -1.2), point(3., 0.), point(-3., 1.2), point(-3., -1.2)};
+        group.append(ExtrusionLoop(path));
+        above.append(group);
+    } else {
+        path.polyline.points = {point(-0.1, -0.1), point(0.1, -0.1), point(0.1, 0.1), point(-0.1, 0.1), point(-0.1, -0.1)};
+        above.append(ExtrusionLoop(path));
+    }
 
     IslandAnchors anchors;
     anchors.prepare(part, SupportParameters(part));
-    CHECK(diff_ex(lower.lslices, anchors.slices(lower)).empty());
+    const auto &obstacles = anchors.slices(lower);
+    CHECK(Geometry::contains(obstacles, center));
+    if (extension) {
+        CHECK(Geometry::contains(lower.lslices, point(3., 0.)));
+        CHECK_FALSE(Geometry::contains(obstacles, point(3., 0.)));
+    } else
+        CHECK(diff_ex(lower.lslices, obstacles).empty());
 }
 
 TEST_CASE("A short rounded reversal needs one contact across several vertices", "[SupportIslandAnchor]")
