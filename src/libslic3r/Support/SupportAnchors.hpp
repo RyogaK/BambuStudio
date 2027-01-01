@@ -21,7 +21,6 @@ struct IslandAnchorWall {
     std::vector<Candidate> seams;
     std::vector<Candidate> points;
     bool closed = false;
-    bool infill = false;
     Polygon perimeter;
     double bead_width = 0.;
 

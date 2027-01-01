@@ -450,7 +450,6 @@ Polygons IslandAnchors::collect(const Layer &layer, const SupportParameters &par
         if (line.points.size() < 2)
             return;
         auto wall = IslandAnchorWall::from_path(line, entity.is_loop() && !filling, width);
-        wall.infill = filling;
         if (wall.closed && std::find(isolated.begin(), isolated.end(), &entity) != isolated.end()) {
             // Use the unmodified wall to seed the supports. Rank starts on
             // a copy with the same simplification and direction as the G-code.
