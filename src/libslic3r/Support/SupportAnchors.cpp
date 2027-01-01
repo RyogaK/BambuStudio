@@ -427,8 +427,9 @@ Polygons IslandAnchors::collect(const Layer &layer, const SupportParameters &par
                 break;
             }
         }
-        if (floating)
-            if (const auto *loop = first_wall(layer, island))
+        // An island can rest on a post inside a completely unsupported first wall.
+        if (const auto *loop = first_wall(layer, island))
+            if (floating || (!Geometry::contains(lower, loop->first_point()) && intersection(lower, loop->polygons_covered_by_width()).empty()))
                 isolated.push_back(loop);
     }
 
@@ -447,7 +448,6 @@ Polygons IslandAnchors::collect(const Layer &layer, const SupportParameters &par
         if (line.points.size() < 2)
             return;
         auto wall = IslandAnchorWall::from_path(line, entity.is_loop() && !filling, width);
-        wall.infill = filling;
         if (wall.closed && std::find(isolated.begin(), isolated.end(), &entity) != isolated.end()) {
             // Use the unmodified wall to seed the supports. Rank starts on
             // a copy with the same simplification and direction as the G-code.
