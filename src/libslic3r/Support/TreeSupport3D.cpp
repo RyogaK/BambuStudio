@@ -5691,25 +5691,20 @@ void organic_draw_branches(
         }
     }
 
-    // With zero top gap, ordinary branches may run under the same wall.
-    // Keep its projection clear of sibling branches at the contact plane so
-    // the required outer edge does not disappear inside a merged branch.
-    std::vector<Polygons> contact_clearance;
-    if (!direct_nodes.empty() && config.z_distance_top_layers == 0) {
-        for (size_t id = 0; id + 1 < print_object.layer_count() && id < direct_nodes.size(); ++id) {
-            Polygons tips;
-            for (const auto *node : direct_nodes[id]) {
-                const auto &state = node->state;
-                if (state.distance_to_top == 0)
-                    tips.push_back(IslandAnchors::disk(state.target_position, state.direct_tip_radius));
-            }
-            if (!tips.empty()) {
-                if (contact_clearance.empty())
-                    contact_clearance.resize(move_bounds.size());
-                const float width = float(config.support_line_width);
-                auto wall = intersection(print_object.get_layer(id + 1)->lslices, offset(tips, width));
-                contact_clearance[id] = offset(wall, width);
-            }
+    // Keep the contact edge out of sibling branches. A nonzero top gap
+    // may still omit a narrow wall from the ordinary collision outlines.
+    std::vector<Polygons> contact_clearance(direct_nodes.size());
+    for (size_t id = 0; id < direct_nodes.size() && id + 1 < print_object.layer_count(); ++id) {
+        Polygons tips;
+        for (const auto *node : direct_nodes[id]) {
+            const auto &state = node->state;
+            if (state.distance_to_top == 0)
+                tips.push_back(IslandAnchors::disk(state.target_position, state.direct_tip_radius));
+        }
+        if (!tips.empty()) {
+            const float width = float(config.support_line_width);
+            auto wall = intersection(print_object.get_layer(id + 1)->lslices, offset(tips, width));
+            contact_clearance[id] = offset(wall, width);
         }
     }
 

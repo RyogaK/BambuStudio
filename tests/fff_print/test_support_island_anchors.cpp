@@ -849,6 +849,49 @@ TEST_CASE("A hybrid tree can anchor a second-layer wall on the build plate", "[S
     REQUIRE(std::any_of(base.begin(), base.end(), [&](const ExPolygon &area) { return area.contains(seam); }));
 }
 
+TEST_CASE("A neighboring organic branch does not swallow the contact under a narrow wall", "[SupportIslandAnchor]")
+{
+    auto config = anchor_config();
+    config.set_deserialize_strict({{"support_type", "tree(auto)"}, {"support_style", "tree_organic"},
+                                   {"support_interface_filament", "1"}, {"support_top_z_distance", "0.2"},
+                                   {"support_interface_top_layers", "3"}, {"support_interface_spacing", "0.5"},
+                                   {"support_line_width", "0.42"}, {"tree_support_tip_diameter", "1.5"},
+                                   {"wall_generator", "classic"}, {"wall_loops", "1"}, {"outer_wall_line_width", "0.45"}});
+    Model model;
+    auto *object = model.add_object();
+    auto box = [object](float x, float y, float z, float width, float height) {
+        auto mesh = make_cube(width, width, height);
+        mesh.translate(x, y, z);
+        object->add_volume(std::move(mesh));
+    };
+    box(0.f, 0.f, 0.f, 4.f, 8.f);
+    box(13.75f, 1.75f, 6.f, 0.5f, 0.6f);
+    box(11.5f, -0.5f, 6.6f, 5.f, 2.f);
+    object->add_instance()->set_offset(Vec3d(80., 80., 0.));
+    object->ensure_on_bed();
+    Print print;
+    print.auto_assign_extruders(object);
+    print.apply(model, config);
+    print.set_status_silent();
+    print.set_no_check_flag(true);
+    print.process();
+
+    const auto &part = *print.get_object(0);
+    const auto *support = part.get_support_layer_at_printz(6., EPSILON);
+    REQUIRE(support != nullptr);
+    Polygons tips;
+    const auto paths = support->support_fills.flatten();
+    for (const auto *path : paths.entities)
+        if (path->role() == erSupportMaterial)
+            path->polygons_covered_by_width(tips, 0.f);
+    const auto walls = part.get_layer(30)->get_region(0)->perimeters.flatten();
+    REQUIRE(walls.entities.size() == 2);
+    const auto *wall = walls.entities[0]->length() < walls.entities[1]->length() ? walls.entities[0] : walls.entities[1];
+    const auto line = wall->as_polyline();
+    REQUIRE_FALSE(line.points.empty());
+    CHECK(diff_pl(Polylines{line}, union_(tips)).empty());
+}
+
 TEST_CASE("A hybrid branch keeps its opening through every interface layer", "[SupportIslandAnchor]")
 {
     DynamicPrintConfig config = anchor_config();
