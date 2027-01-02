@@ -837,19 +837,8 @@ float TreeSupport::top_z_for_overhang(size_t obj_layer_nr, const ExPolygon &over
 
 void TreeSupport::union_outlines_within_top_z(ExPolygons &collision, size_t obj_layer_nr, bool clamp_to_first_layer_gap) const
 {
-    if (top_z_distance <= EPSILON) {
-        // At a bare contact a neighbouring branch may swallow the contact
-        // into its hollow centre. Reserve the wall above for the selected tip.
-        const size_t above_id = obj_layer_nr + 1;
-        if (!m_support_params.has_top_contacts && above_id < m_anchor_contacts.size() && !m_anchor_contacts[above_id].empty()) {
-            const float width = float(m_support_params.support_material_flow.scaled_width());
-            const auto local = offset(m_anchor_contacts[above_id], width);
-            const auto wall = intersection(m_anchors.slices(*m_object->get_layer(above_id)), local);
-            append(collision, offset_ex(wall, width));
-            collision = union_ex(collision);
-        }
+    if (top_z_distance <= EPSILON)
         return;
-    }
     // The object first layer is already offset by support_object_first_layer_gap. Outlines above still
     // have to be cleared, but expanding them by the full top-z gap cancels a smaller first-layer gap on a
     // vertical wall (the upper outline matches this one). Clamp only the XY expansion; the Z window stays
@@ -4253,7 +4242,7 @@ void TreeSupport::draw_circles()
     // Follow existing links. A branch carrying a direct contact must stay
     // base material through the interface, even when a nearby roof overlaps it.
     std::unordered_set<const SupportNode *> direct_branches;
-    if (!m_anchor_contacts.empty())
+    if (!m_anchor_sites.empty())
         for (const auto &nodes : contact_nodes)
             for (const auto *node : nodes)
                 if (node->direct_contact)
@@ -4528,6 +4517,14 @@ void TreeSupport::draw_circles()
                 data.interface_id           = interface_id;
                 if (! relaxed_base_areas.empty())
                     collision_base = diff_ex(get_collision(false), union_ex(relaxed_base_areas));
+                // A hollow trunk can swallow the rim carrying the wall above. Keep
+                // other branches off that wall without trimming the interface.
+                if (!data.contact_footprints.empty() && obj_layer_nr + 1 < m_object->layer_count()) {
+                    const float width = float(m_support_params.support_material_flow.scaled_width());
+                    const auto &above = m_anchors.slices(*m_object->get_layer(obj_layer_nr + 1));
+                    const auto wall = intersection(above, offset(data.contact_footprints, width));
+                    append(collision_base, diff_ex(offset(wall, width), data.contact_footprints));
+                }
                 data.has_relaxed_base       = ! relaxed_base_areas.empty();
                 data.collision_base         = std::move(collision_base);
                 data.area_poly              = std::move(area_poly);
@@ -7065,7 +7062,6 @@ Polygons TreeSupport::insert_anchor_points(size_t id, double scaled_tip_radius, 
 void TreeSupport::generate_contact_points()
 {
     const PrintObjectConfig &config = m_object->config();
-    m_anchor_contacts.resize(m_anchor_sites.size());
     const coordf_t point_spread = scale_(config.tree_support_branch_distance.value);
     const coordf_t max_bridge_length = scale_(config.max_bridge_length.value);
     coord_t    radius_scaled         = scale_(base_radius);
@@ -7231,7 +7227,7 @@ void TreeSupport::generate_contact_points()
                 overhang_top_z = 0.;
                 overhang_gap_layers = 0;
                 overhang_gap_height = layer->lower_layer->height;
-                m_anchor_contacts[layer_nr] = insert_anchor_points(layer_nr, scaled<double>(tip_radius), 1,
+                insert_anchor_points(layer_nr, scaled<double>(tip_radius), 1,
                     [&](const Point &contact, const Point &center, const Polygon &tip) {
                         const double radius = 0.5 * unscale<double>(get_extents(tip).size().x());
                         auto *node = insert_point(contact, ExPolygon(tip), radius, false, false, &center);

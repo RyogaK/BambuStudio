@@ -1001,7 +1001,7 @@ TEST_CASE("A neighboring branch leaves the contact wall under a narrow start", "
         object->add_volume(std::move(mesh));
     };
     box(0.f, 0.f, 0.f, 4.f, 8.f);
-    box(13.75f, 1.75f, 6.f, 0.5f, 0.6f);
+    float stem_height = 0.6f;
     SECTION("An organic tip crosses the top gap") {
         config.set_deserialize_strict({{"support_style", "tree_organic"}, {"support_top_z_distance", "0.2"},
                                        {"support_interface_top_layers", "3"}, {"support_interface_spacing", "0.5"}});
@@ -1012,6 +1012,15 @@ TEST_CASE("A neighboring branch leaves the contact wall under a narrow start", "
                                        {"support_interface_top_layers", "0"}});
         box(12.5f, 0.5f, 6.6f, 3.f, 2.f);
     }
+    SECTION("A hybrid tip keeps its wall where a thicker branch passes under the start") {
+        config.set_deserialize_strict({{"support_style", "tree_hybrid"}, {"support_interface_filament", "2"},
+                                       {"support_on_build_plate_only", "0"}, {"support_interface_top_layers", "3"},
+                                       {"tree_support_tip_diameter", "0.8"}, {"tree_support_branch_diameter", "2"},
+                                       {"independent_support_layer_height", "0"}});
+        stem_height = 1.f;
+        box(13.f, 1.f, 7.f, 2.f, 2.f);
+    }
+    box(13.75f, 1.75f, 6.f, 0.5f, stem_height);
     object->add_instance()->set_offset(Vec3d(80., 80., 0.));
     object->ensure_on_bed();
     Print print;

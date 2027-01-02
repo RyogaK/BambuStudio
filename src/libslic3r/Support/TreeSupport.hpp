@@ -638,7 +638,6 @@ private:
      */
     IslandAnchors m_anchors;
     IslandAnchorLayers m_anchor_sites;
-    std::vector<Polygons> m_anchor_contacts;
     void finish_anchors();
 
     void generate_contact_points();
