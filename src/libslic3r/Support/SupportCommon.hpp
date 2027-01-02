@@ -21,6 +21,8 @@ namespace Slic3r {
 class PrintObject;
 class SupportLayer;
 
+Polygons collect_region_slices_by_type(const Layer &layer, SurfaceType surface_type);
+
 // The model and support may use different Z grids. Include the local
 // object layer beneath the gap and walk down by height, not layer count.
 // The caller sets the last Z that can already carry this support.

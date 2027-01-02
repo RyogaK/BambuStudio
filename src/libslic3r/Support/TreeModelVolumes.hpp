@@ -25,6 +25,7 @@ namespace Slic3r
 
 class BuildVolume;
 class PrintObject;
+class IslandAnchors;
 
 namespace TreeSupport3D
 {
@@ -44,7 +45,7 @@ public:
         double progress_multiplier, 
         double progress_offset, 
 #endif // SLIC3R_TREESUPPORTS_PROGRESS
-        const std::vector<Polygons> &additional_excluded_areas = {});
+        const std::vector<Polygons> &additional_excluded_areas = {}, const IslandAnchors *anchors = nullptr);
     TreeModelVolumes(TreeModelVolumes&&) = default;
     TreeModelVolumes& operator=(TreeModelVolumes&&) = default;
 

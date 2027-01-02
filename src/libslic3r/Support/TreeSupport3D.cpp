@@ -349,7 +349,10 @@ static std::vector<std::pair<TreeSupportSettings, std::vector<size_t>>> group_me
 /*!
  * \brief Precalculates all avoidances, that could be required.
  */
-[[nodiscard]] static LayerIndex precalculate(const Print &print, const std::vector<Polygons> &overhangs, const TreeSupportSettings &config, const std::vector<size_t> &object_ids, TreeModelVolumes &volumes, std::function<void()> throw_on_cancel)
+[[nodiscard]] static LayerIndex precalculate(const Print &print, const std::vector<Polygons> &overhangs,
+                                               const TreeSupportSettings &config, const std::vector<size_t> &object_ids,
+                                               TreeModelVolumes &volumes, std::function<void()> throw_on_cancel,
+                                               const IslandAnchorLayers &sites)
 {
     // calculate top most layer that is relevant for support
     LayerIndex max_layer = 0;
@@ -358,10 +361,14 @@ static std::vector<std::pair<TreeSupportSettings, std::vector<size_t>>> group_me
         const int       num_raft_layers      = int(config.raft_layers.size());
         const int       num_layers           = int(print_object.layer_count()) + num_raft_layers;
         int                max_support_layer_id = 0;
-        for (int layer_id = std::max<int>(num_raft_layers, 1); layer_id < num_layers; ++ layer_id)
+        for (int layer_id = std::max<int>(num_raft_layers, 1); layer_id < num_layers; ++ layer_id) {
             if (! overhangs[layer_id].empty())
                 max_support_layer_id = layer_id;
-        max_layer = std::max(max_support_layer_id - int(config.z_distance_top_layers), 0);
+            // A direct contact may be above the last ordinary overhang.
+            if (size_t(layer_id) < sites.size() && !sites[layer_id].walls.empty())
+                max_layer = layer_id;
+        }
+        max_layer = std::max<LayerIndex>(max_support_layer_id - int(config.z_distance_top_layers), max_layer);
     }
     if (max_layer > 0)
         // The actual precalculation happens in TreeModelVolumes.
@@ -866,15 +873,25 @@ public:
         }
     }
 
+    bool insert_anchor(const Point &point, const Polygon &tip, LayerIndex top)
+    {
+        const LayerIndex below = std::max<LayerIndex>(0, top - int(config.z_distance_top_layers));
+        const LineStatus status = get_avoidance_status(point, config.min_radius, below, volumes, config);
+        if (status == LineStatus::INVALID)
+            return false;
+        return add_point_as_influence_area({point, status}, top, 1, false, true, config.xy_min_distance, get_extents(tip).size().x() / 2);
+    }
+
 private:
     // called by this->add_points_along_lines()
-    void add_point_as_influence_area(
+    bool add_point_as_influence_area(
         std::pair<Point, LineStatus> p,
         LayerIndex insert_layer,
         size_t dont_move_until,
         bool roof,
         bool skip_ovalisation,
-        coord_t xy_min_distance)
+        coord_t xy_min_distance,
+        coord_t direct_tip_radius = 0)
     {
         bool to_bp = p.second == LineStatus::TO_BP || p.second == LineStatus::TO_BP_SAFE;
         bool gracious = to_bp || p.second == LineStatus::TO_MODEL_GRACIOUS || p.second == LineStatus::TO_MODEL_GRACIOUS_SAFE;
@@ -882,7 +899,7 @@ private:
         if (! config.support_rests_on_model && ! to_bp) {
             BOOST_LOG_TRIVIAL(warning) << "Tried to add an invalid support point";
             tree_supports_show_error("Unable to add tip. Some overhang may not be supported correctly."sv, true);
-            return;
+            return false;
         }
         Polygons circle{ m_base_circle };
         circle.front().translate(p.first);
@@ -911,11 +928,14 @@ private:
                 state.supports_roof = roof;
                 state.dont_move_until = dont_move_until;
                 state.can_use_safe_radius = safe_radius;
-                state.missing_roof_layers = force_tip_to_roof ? dont_move_until : 0;
+                state.direct_tip_radius = direct_tip_radius;
+                state.missing_roof_layers = force_tip_to_roof && !direct_tip_radius ? dont_move_until : 0;
                 state.skip_ovalisation = skip_ovalisation;
                 move_bounds[insert_layer].emplace_back(state, std::move(circle));
+                return true;
             }
         }
+        return false;
     }
 
     // Outputs
@@ -1174,7 +1194,8 @@ void generate_initial_areas(
     const std::vector<Polygons>     &overhangs,
     std::vector<SupportElements>    &move_bounds,
     InterfacePlacer                 &interface_placer,
-    std::function<void()>            throw_on_cancel)
+    std::function<void()>            throw_on_cancel,
+    TreeSupport                    *tree_support)
 {
     using                           AvoidanceType = TreeModelVolumes::AvoidanceType;
     TreeSupportMeshGroupSettings    mesh_group_settings(print_object);
@@ -1226,7 +1247,6 @@ void generate_initial_areas(
             }
         }
 
-    size_t                                          num_support_layers;
     int                                             raft_contact_layer_idx;
     // Layers with their overhang regions.
     struct RawOverhang {
@@ -1236,19 +1256,30 @@ void generate_initial_areas(
     };
     std::vector<RawOverhang> raw_overhangs;
 
+    RichInterfacePlacer rich_interface_placer{interface_placer, volumes, force_tip_to_roof, move_bounds.size(), move_bounds};
     {
         const size_t num_raft_layers     = config.raft_layers.size();
         const size_t first_support_layer = std::max(int(num_raft_layers) - int(z_distance_delta), 1);
-        num_support_layers  = size_t(std::max(0, int(print_object.layer_count()) + int(num_raft_layers) - int(z_distance_delta)));
         raft_contact_layer_idx = generate_raft_contact(print_object, config, interface_placer);
-        // Enumerate layers for which the support tips may be generated from overhangs above.
-        raw_overhangs.reserve(num_support_layers - first_support_layer);
-        for (size_t layer_idx = first_support_layer; layer_idx < num_support_layers; ++ layer_idx) {
-            const size_t overhang_idx = layer_idx + z_distance_delta;
-            if (overhangs[overhang_idx].empty())
+        raw_overhangs.reserve(overhangs.size());
+        for (size_t overhang_idx = 1; overhang_idx < overhangs.size(); ++overhang_idx) {
+            // Insert the requested tips before sampling any ordinary overhang.
+            // Only an accepted tip occupies space in the roof pattern.
+            Polygons tips;
+            if (tree_support && overhang_idx < tree_support->anchor_sites().size() &&
+                !tree_support->anchor_sites()[overhang_idx].walls.empty()) {
+                tips = tree_support->insert_anchor_points(overhang_idx, config.min_radius, std::max<size_t>(1, config.z_distance_top_layers),
+                    [&](const Point &, const Point &center, const Polygon &tip) {
+                        return rich_interface_placer.insert_anchor(center, tip, LayerIndex(overhang_idx - 1));
+                    });
+            }
+            if (overhang_idx < first_support_layer + z_distance_delta || overhangs[overhang_idx].empty())
                 continue;
 
+            const size_t layer_idx = overhang_idx - z_distance_delta;
             Polygons remaining = overhangs[overhang_idx];
+            if (!tips.empty())
+                remaining = diff(remaining, offset(tips, float(config.min_radius)));
             const size_t object_layer_idx = overhang_idx - num_raft_layers;
             if (split_overhangs_by_region && object_layer_idx < print_object.layer_count()) {
                 const Layer *object_layer = print_object.get_layer(object_layer_idx);
@@ -1282,8 +1313,6 @@ void generate_initial_areas(
                 raw_overhangs.push_back({ layer_idx, std::move(remaining), config.xy_min_distance });
         }
     }
-
-    RichInterfacePlacer rich_interface_placer{ interface_placer, volumes, force_tip_to_roof, num_support_layers, move_bounds };
 
     tbb::parallel_for(tbb::blocked_range<size_t>(0, raw_overhangs.size()),
         [&volumes, &config, &raw_overhangs, &mesh_group_settings,
@@ -2475,6 +2504,14 @@ void create_layer_pathing(const TreeModelVolumes &volumes, const TreeSupportSett
                 assert(!el.influence_area.empty());
                 SupportElement::ParentIndices parents;
                 parents.emplace_back(element_idx);
+                // The overhang excludes ordinary branches throughout its top gap.
+                // Carry only the validated tip's influence area through that gap
+                // and resume normal routing on the layer checked at seeding.
+                if (el.state.direct_tip_radius && el.state.distance_to_top + 1 < config.z_distance_top_layers) {
+                    move_bounds[layer_idx - 1].emplace_back(
+                        SupportElementState::propagate_down(el.state), std::move(parents), Polygons(el.influence_area));
+                    continue;
+                }
                 influence_areas.push_back({ el.state, parents });
             }
             increase_areas_one_layer(volumes, config, influence_areas, layer_idx, prev_layer, merge_this_layer, throw_on_cancel);
@@ -4823,7 +4860,7 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
 #ifdef SLIC3R_TREESUPPORTS_PROGRESS
             m_progress_multiplier, m_progress_offset,
 #endif // SLIC3R_TREESUPPORTS_PROGRESS
-            /* additional_excluded_areas */{} };
+            /* additional_excluded_areas */{}, &tree_support->anchor_geometry() };
 
         //FIXME generating overhangs just for the first mesh of the group.
         assert(processing.second.size() == 1);
@@ -4867,8 +4904,8 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
         std::vector<Polygons>        overhangs = generate_overhangs(config, *print.get_object(processing.second.front()), throw_on_cancel);
 #endif
         // ### Precalculate avoidances, collision etc.
-        size_t num_support_layers = precalculate(print, overhangs, processing.first, processing.second, volumes, throw_on_cancel);
-
+        size_t num_support_layers = precalculate(print, overhangs, processing.first, processing.second, volumes, throw_on_cancel,
+                                                 tree_support->anchor_sites());
         bool   has_support = num_support_layers > 0;
         bool   has_raft = config.raft_layers.size() > 0;
         num_support_layers = std::max(num_support_layers, config.raft_layers.size());
@@ -4932,7 +4969,7 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
 
             for (size_t mesh_idx : processing.second)
                 generate_initial_areas(*print.get_object(mesh_idx), volumes, config, overhangs,
-                    move_bounds, interface_placer, throw_on_cancel);
+                    move_bounds, interface_placer, throw_on_cancel, tree_support);
             auto t_gen = std::chrono::high_resolution_clock::now();
 
 #ifdef TREESUPPORT_DEBUG_SVG
@@ -5460,6 +5497,9 @@ void organic_draw_branches(
     // All SupportElements are put into a layer independent storage to improve parallelization.
     std::vector<std::pair<SupportElement*, int>> elements_with_link_down;
     std::vector<size_t>                          linear_data_layers;
+    // Index direct tips while linking the tree. No extra node scan or
+    // per-layer allocations are needed for an ordinary tree.
+    std::vector<std::vector<const SupportElement *>> direct_nodes;
     {
         std::vector<std::pair<SupportElement*, int>> map_downwards_old;
         std::vector<std::pair<SupportElement*, int>> map_downwards_new;
@@ -5492,6 +5532,12 @@ void organic_draw_branches(
                         map_downwards_new.emplace_back(&parent, elem_idx);
                 }
 
+                if (elem.state.direct_tip_radius && elem.state.result_on_layer_is_set() &&
+                    elem.state.distance_to_top <= config.settings.support_roof_layers + 1) {
+                    if (direct_nodes.empty())
+                        direct_nodes.resize(move_bounds.size());
+                    direct_nodes[layer_idx].push_back(&elem);
+                }
                 elements_with_link_down.push_back({ &elem, int(child) });
             }
             std::swap(map_downwards_old, map_downwards_new);
@@ -5645,12 +5691,29 @@ void organic_draw_branches(
         }
     }
 
+    // Keep the contact edge out of sibling branches. A nonzero top gap
+    // may still omit a narrow wall from the ordinary collision outlines.
+    std::vector<Polygons> contact_clearance(direct_nodes.size());
+    for (size_t id = 0; id < direct_nodes.size() && id + 1 < print_object.layer_count(); ++id) {
+        Polygons tips;
+        for (const auto *node : direct_nodes[id]) {
+            const auto &state = node->state;
+            if (state.distance_to_top == 0)
+                tips.push_back(IslandAnchors::disk(state.target_position, state.direct_tip_radius));
+        }
+        if (!tips.empty()) {
+            const float width = float(config.support_line_width);
+            auto wall = intersection(print_object.get_layer(id + 1)->lslices, offset(tips, width));
+            contact_clearance[id] = offset(wall, width);
+        }
+    }
+
     const SlicingParameters& slicing_params = print_object.slicing_parameters();
     MeshSlicingParams mesh_slicing_params;
     mesh_slicing_params.mode = MeshSlicingParams::SlicingMode::Positive;
 
     tbb::parallel_for(tbb::blocked_range<size_t>(0, trees.size(), 1),
-        [&trees, &volumes, &config, &slicing_params, &move_bounds, &mesh_slicing_params, &throw_on_cancel](const tbb::blocked_range<size_t>& range) {
+        [&trees, &contact_clearance, &volumes, &config, &slicing_params, &move_bounds, &mesh_slicing_params, &throw_on_cancel](const tbb::blocked_range<size_t>& range) {
             indexed_triangle_set    partial_mesh;
             std::vector<float>      slice_z;
             std::vector<Polygons>   bottom_contacts;
@@ -5741,7 +5804,18 @@ void organic_draw_branches(
                     bottom_contacts.clear();
                     //FIXME parallelize?
                     for (LayerIndex i = 0; i < LayerIndex(slices.size()); ++i) {
-                        slices[i] = diff_clipped(slices[i], volumes.getCollision(0, layer_begin + i, true)); // FIXME parent_uses_min || draw_area.element->state.use_min_xy_dist);
+                        const auto &tip = branch.path.back()->state;
+                        const size_t depth = size_t(tip.layer_idx - (layer_begin + i));
+                        if (branch.has_tip && tip.direct_tip_radius > 0 && (depth == 0 || depth < config.z_distance_top_layers)) {
+                            // Only the selected contact can enter the local top gap.
+                            // No other branch may use this clearance.
+                            slices[i] = intersection(slices[i], Polygons{IslandAnchors::disk(tip.target_position, tip.direct_tip_radius)});
+                        } else {
+                            slices[i] = diff_clipped(slices[i], volumes.getCollision(0, layer_begin + i, true));
+                            const size_t id = size_t(layer_begin + i);
+                            if (id < contact_clearance.size() && !contact_clearance[id].empty())
+                                slices[i] = diff_clipped(slices[i], contact_clearance[id]);
+                        }
                         slices[i] = intersection(slices[i], volumes.m_bed_area);
                     }
                     // Per-branch model-severed fragment removal is deferred to a tree-level
@@ -6004,7 +6078,7 @@ void organic_draw_branches(
     const std::vector<Polygons> band_keep_out    = merged_band_keep_out(print_object, config, num_final_layers);
 
     tbb::parallel_for(tbb::blocked_range<size_t>(0, num_final_layers, 1),
-        [&print_object, &config, &slices, &band_keep_out, &bottom_contacts, &top_contacts, &intermediate_layers, &layer_storage, &throw_on_cancel](const tbb::blocked_range<size_t>& range) {
+        [&print_object, &config, &slices, &direct_nodes, &band_keep_out, &bottom_contacts, &top_contacts, &intermediate_layers, &layer_storage, &throw_on_cancel](const tbb::blocked_range<size_t>& range) {
             for (size_t layer_idx = range.begin(); layer_idx < range.end(); ++layer_idx) {
                 Slice& slice = slices[layer_idx];
                 assert(intermediate_layers[layer_idx] == nullptr);
@@ -6027,7 +6101,15 @@ void organic_draw_branches(
 
                 // Subtract top contact layer polygons from support base.
                 SupportGeneratorLayer* top_contact_layer = top_contacts.empty() ? nullptr : top_contacts[layer_idx];
+                Polygons direct;
+                if (layer_idx < direct_nodes.size())
+                    for (const auto *node : direct_nodes[layer_idx]) {
+                        const coord_t r = support_element_radius(config, node->state);
+                        direct.push_back(IslandAnchors::disk(node->state.result_on_layer, r + config.support_line_width / 2));
+                    }
                 if (top_contact_layer && !top_contact_layer->polygons.empty() && !base_layer_polygons.empty()) {
+                    if (!direct.empty())
+                        top_contact_layer->polygons = diff(top_contact_layer->polygons, offset(intersection(direct, base_layer_polygons), float(0.2 * config.support_line_width)));
                     base_layer_polygons = diff(base_layer_polygons, top_contact_layer->polygons);
                     if (!bottom_contact_polygons.empty())
                         //FIXME it may be better to clip bottom contacts with top contacts first after they are propagated to produce interface layers.
@@ -6043,6 +6125,8 @@ void organic_draw_branches(
                     SupportGeneratorLayer* base_layer = intermediate_layers[layer_idx] = &layer_allocate(
                         layer_storage, SupporLayerType::sltBase, print_object.slicing_parameters(), config, layer_idx);
                     base_layer->polygons = union_(base_layer_polygons);
+                    if (!direct.empty())
+                        base_layer->anchor_polygons = offset(intersection(direct, base_layer->polygons), float(0.2 * config.support_line_width));
                 }
 
                 throw_on_cancel();

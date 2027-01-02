@@ -1624,6 +1624,16 @@ void TreeSupport::detect_overhangs(bool check_support_necessity/* = false*/)
         if (!layer->cantilevers.empty()) has_cantilever = true;
     }
 
+    // Wall starts are a second source of demand. They share the projected
+    // blockers but need not lie in an ordinary overhang.
+    if (m_anchors.size()) {
+        m_anchor_sites.resize(m_anchors.size());
+        tbb::parallel_for(size_t(1), m_anchors.size(), [&](size_t id) {
+            if (!m_object->print()->canceled())
+                m_anchors.collect(*m_object->get_layer(id), m_support_params, blockers, {}, m_anchor_sites[id]);
+        });
+    }
+
     BOOST_LOG_TRIVIAL(info) << "Tree support overhang detection done. " << layers_with_overhangs << " layers with overhangs. nEnforced=" << layers_with_enforcers;
 
 #ifdef SUPPORT_TREE_DEBUG_TO_SVG
@@ -3779,12 +3789,41 @@ void TreeSupport::move_bounds_to_contact_nodes(std::vector<TreeSupport3D::Suppor
     }
 }
 
+void TreeSupport::finish_anchors()
+{
+    // Choose a seam only where a printed branch wall actually reaches it.
+    // Smoothing, trimming or a merge may have moved a tip away from its target.
+    const bool reuse = m_slicing_params.gap_support_object <= EPSILON &&
+                       (!m_support_params.has_top_contacts || m_support_params.can_merge_support_regions);
+    for (size_t id = 1; id < m_anchor_sites.size(); ++id) {
+        auto &sites = m_anchor_sites[id];
+        auto *layer = m_object->get_layer(id);
+        sites.apply_model_contacts(*layer);
+        if (sites.walls.empty())
+            continue;
+        throw_on_cancel();
+        const auto *support = m_object->get_support_layer_at_printz(layer->bottom_z(), EPSILON);
+        if (!support)
+            continue;
+        Polygons paths;
+        const auto flat = support->support_fills.flatten();
+        for (const auto *path : flat.entities)
+            if (path->role() == erSupportMaterial || (reuse && (path->role() == erSupportMaterialInterface || path->role() == erSupportTransition)))
+                path->polygons_covered_by_width(paths, 0.f);
+        sites.reuse_contacts(*layer, offset(union_ex(paths), float(-0.05 * m_support_params.support_material_flow.scaled_width())));
+    }
+}
+
 void TreeSupport::generate()
 {
     if (!is_tree(m_object_config->support_type.value)) return;
 
+    m_anchors.prepare(*m_object, m_support_params);
+    if (m_anchors.has_trimmed_slices())
+        m_ts_data = std::make_shared<TreeSupportData>(*m_object, m_ts_data->m_xy_distance, m_ts_data->m_radius_sample_resolution, &m_anchors);
     if (m_support_params.support_style == smsTreeOrganic) {
         generate_tree_support_3D(*m_object, this, this->throw_on_cancel);
+        finish_anchors();
         return;
     }
     
@@ -3940,6 +3979,7 @@ void TreeSupport::generate()
     const long long support_toolpath_begin_time = Slic3r::Utils::get_current_milliseconds_time_monotonic();
     m_object->print()->set_status(70, _u8L("Generating support"));
     generate_toolpaths();
+    finish_anchors();
     m_object->support_stage_times().toolpath_generate +=
         Slic3r::Utils::get_current_milliseconds_time_monotonic() - support_toolpath_begin_time;
     profiler.stage_finish(STAGE_GENERATE_TOOLPATHS);
@@ -4118,7 +4158,7 @@ Polygons TreeSupport::get_trim_support_regions(
             break;
 
         bool is_overlap = is_layers_overlap(support_layer, object_layer);
-        for (const ExPolygon& expoly : object_layer.lslices) {
+        for (const ExPolygon& expoly : m_anchors.slices(object_layer)) {
             // BBS
             bool is_sharptail = !intersection_ex({ expoly }, object_layer.sharp_tails).empty();
             coordf_t trimming_offset = is_sharptail ? scale_(sharp_tail_xy_gap) :
@@ -4199,6 +4239,16 @@ void TreeSupport::draw_circles()
     };
     // BBS multi-diameter: the per layer state handed from drawing the nodes to finishing the areas. The two run
     // as separate passes so the finishing one can read the roof gaps of every layer a folded slab swallowed.
+    // Follow existing links. A branch carrying a direct contact must stay
+    // base material through the interface, even when a nearby roof overlaps it.
+    std::unordered_set<const SupportNode *> direct_branches;
+    if (!m_anchor_sites.empty())
+        for (const auto &nodes : contact_nodes)
+            for (const auto *node : nodes)
+                if (node->direct_contact)
+                    for (size_t depth = 0; node && node->type == eCircle && depth <= top_interface_layers + 1; ++depth, node = node->child)
+                        direct_branches.insert(node);
+
     struct LayerDrawData
     {
         size_t     obj_layer_nr { 0 };
@@ -4214,6 +4264,8 @@ void TreeSupport::draw_circles()
         ExPolygons cooldown_area;
         // Sorted by width, widest first.
         std::vector<WidenedArea> widened_areas;
+        Points direct_branch_centers;
+        Polygons contact_footprints;
     };
     std::vector<LayerDrawData> layer_draw_data(m_ts_data->layer_heights.size());
 
@@ -4297,6 +4349,8 @@ void TreeSupport::draw_circles()
                 };
                 // 渐变节点已按自身间距裁剪过，收尾时不能再按完整 XY 间距削掉。
                 ExPolygons relaxed_base_areas;
+                LayerDrawData &data = layer_draw_data[layer_nr];
+                ExPolygons direct_tips;
                 // A folded interface is one extrusion over the slab span as well. Its areas come from the overhang
                 // and skip the node collision, so the span has to be cleared when the roof segments are joined.
                 const SupportNode *roof_span_node = nullptr;
@@ -4319,7 +4373,22 @@ void TreeSupport::draw_circles()
                     // Generate directly from overhang polygon if one of the following is true:
                     // 1) node is a normal part of hybrid support
                     // 2) node is virtual
-                    if (node.type == ePolygon || (node.distance_to_top<0 && !node.is_sharp_tail)) {
+                    const bool direct = !direct_branches.empty() && direct_branches.count(&node);
+                    if (direct) {
+                        const auto disk = tree_support_node_disk(node, branch_circle, branch_radius, branch_radius_scaled, SQUARE_SUPPORT);
+                        if (node.direct_contact) {
+                            coordf_t gap = m_ts_data->m_xy_distance;
+                            if (obj_layer_nr == 0)
+                                gap = std::max<coordf_t>(gap, config.support_object_first_layer_gap.value);
+                            area = avoid_object_remove_extra_small_parts(disk, offset_ex(m_ts_data->m_layer_outlines[obj_layer_nr], scale_(gap)));
+                            append(relaxed_base_areas, area);
+                            polygons_append(data.contact_footprints, to_polygons(area));
+                        } else
+                            area = avoid_object_remove_extra_small_parts(disk, get_draw_collision(node, false));
+                        if (!area.empty())
+                            data.direct_branch_centers.push_back(node.position);
+                        append(direct_tips, area);
+                    } else if (node.type == ePolygon || (node.distance_to_top<0 && !node.is_sharp_tail)) {
                     //    if (node.overhang.contour.size() > 100 || node.overhang.holes.size()>1)
                     //        area.emplace_back(node.overhang);
                     //    else {
@@ -4368,9 +4437,19 @@ void TreeSupport::draw_circles()
                             for (const auto &expoly : area)
                                 brim_width = std::max(brim_width, expoly.map_moment_to_expansion(m_object_config->support_speed.values[0], node.dist_mm_to_top));
                         }
-                        area = safe_offset_inc(area, scale_(brim_width), get_node_collision(node, false), scale_(MIN_BRANCH_RADIUS * 0.5), 0, 1);
+                        // A tip on the bed already clears the first object layer. Keep its
+                        // footprint under the wall above, but let the brim respect the top gap.
+                        const auto &collision = get_node_collision(node, false);
+                        ExPolygons brim_collision;
+                        if (node.direct_contact)
+                            brim_collision = diff_ex(collision, area);
+                        area = safe_offset_inc(area, scale_(brim_width), node.direct_contact ? brim_collision : collision,
+                                               scale_(MIN_BRANCH_RADIUS * 0.5), 0, 1);
                     }
-                    if (obj_layer_nr>0 && node.distance_to_top < 0)
+                    if (direct) {
+                        append(base_areas, area);
+                        max_layers_above_base = std::max(max_layers_above_base, node.dist_mm_to_top);
+                    } else if (obj_layer_nr>0 && node.distance_to_top < 0)
                         append(roof_gap_areas, area);
                     else if (m_support_params.num_top_interface_layers > 0 && obj_layer_nr > 0 && (node.support_roof_layers_below == 0 || node.support_roof_layers_below == 1) &&
                              node.distance_to_top >= m_support_params.num_top_interface_layers) {
@@ -4424,7 +4503,13 @@ void TreeSupport::draw_circles()
                 roof_1st_layer = diff_ex(roof_1st_layer, ClipperUtils::clip_clipper_polygons_with_subject_bbox(roof_areas,get_extents(roof_1st_layer)));
                 roof_1st_layer = intersection_ex(roof_1st_layer, m_machine_border);
 
-                LayerDrawData &data         = layer_draw_data[layer_nr];
+                if (!direct_tips.empty()) {
+                    direct_tips = offset_ex(direct_tips, float(0.2 * line_width_scaled));
+                    roof_gap_areas = diff_ex(roof_gap_areas, direct_tips);
+                    roof_areas = diff_ex(roof_areas, direct_tips);
+                    roof_1st_layer = diff_ex(roof_1st_layer, direct_tips);
+                }
+
                 data.obj_layer_nr           = obj_layer_nr;
                 data.max_layers_above_base  = max_layers_above_base;
                 data.max_layers_above_roof  = max_layers_above_roof;
@@ -4432,6 +4517,14 @@ void TreeSupport::draw_circles()
                 data.interface_id           = interface_id;
                 if (! relaxed_base_areas.empty())
                     collision_base = diff_ex(get_collision(false), union_ex(relaxed_base_areas));
+                // A hollow trunk can swallow the rim carrying the wall above. Keep
+                // other branches off that wall without trimming the interface.
+                if (!data.contact_footprints.empty() && obj_layer_nr + 1 < m_object->layer_count()) {
+                    const float width = float(m_support_params.support_material_flow.scaled_width());
+                    const auto &above = m_anchors.slices(*m_object->get_layer(obj_layer_nr + 1));
+                    const auto wall = intersection(above, offset(data.contact_footprints, width));
+                    append(collision_base, diff_ex(offset(wall, width), data.contact_footprints));
+                }
                 data.has_relaxed_base       = ! relaxed_base_areas.empty();
                 data.collision_base         = std::move(collision_base);
                 data.area_poly              = std::move(area_poly);
@@ -4526,7 +4619,7 @@ void TreeSupport::draw_circles()
                         for (size_t i = 0; i <= bottom_gap_layers && i <= obj_layer_nr_next; i++)
                         {
                             const Layer *below_layer      = m_object->get_layer(obj_layer_nr_next - i);
-                            ExPolygons bottom_interface = std::move(intersection_ex(base_areas, below_layer->lslices));
+                            ExPolygons bottom_interface = intersection_ex(base_areas, m_anchors.slices(*below_layer));
                             floor_areas.insert(floor_areas.end(), bottom_interface.begin(), bottom_interface.end());
                         }
                     }
@@ -4538,7 +4631,7 @@ void TreeSupport::draw_circles()
                 }
                 if (bottom_gap_layers > 0 && m_ts_data->layer_heights[layer_nr].obj_layer_nr > bottom_gap_layers) {
                     const Layer* below_layer = m_object->get_layer(m_ts_data->layer_heights[layer_nr].obj_layer_nr - bottom_gap_layers);
-                    ExPolygons bottom_gap_area = std::move(intersection_ex(floor_areas, below_layer->lslices));
+                    ExPolygons bottom_gap_area = intersection_ex(floor_areas, m_anchors.slices(*below_layer));
                     if (!bottom_gap_area.empty()) {
                         floor_areas = std::move(diff_ex(floor_areas, bottom_gap_area));
                     }
@@ -4594,9 +4687,19 @@ void TreeSupport::draw_circles()
                 for (auto &area_group : area_groups) {
                     auto& expoly = area_group.area;
                     expoly->holes.erase(std::remove_if(expoly->holes.begin(), expoly->holes.end(),
-                                                       [](auto &hole) {
-                                                           auto bbox_size = get_extents(hole).size();
-                                                           return bbox_size[0] < scale_(2) && bbox_size[1] < scale_(2);
+                                                       [&](auto &hole) {
+                                                           const auto bbox_size = get_extents(hole).size();
+                                                           if (bbox_size[0] >= scale_(2) || bbox_size[1] >= scale_(2))
+                                                               return false;
+                                                           // A contact wall borders the opening left by its tip.
+                                                           if (area_group.type == SupportLayer::BaseType && !data.contact_footprints.empty())
+                                                               return intersection_clipped({hole}, data.contact_footprints, ApplySafetyOffset::Yes).empty();
+                                                           // A roof can surround the branch on several layers.
+                                                           if (area_group.type == SupportLayer::RoofType || area_group.type == SupportLayer::Roof1stLayer)
+                                                               for (const Point &center : data.direct_branch_centers)
+                                                                   if (hole.contains(center))
+                                                                       return false;
+                                                           return true;
                                                        }),
                                         expoly->holes.end());
 
@@ -6746,6 +6849,14 @@ std::vector<LayerHeightData> TreeSupport::plan_layer_heights()
                 // insertion will fail if there is already a key of print_z, so no need to check
                 bounds.insert({print_z, height});
                 bounds.insert({print_z - height, 0}); // the bottom_z of the layer
+                // A real tip and a virtual gap may share a top plane. Both
+                // bottoms constrain the independent support layer schedule.
+                if (contact_nodes[layer_nr].front()->direct_contact)
+                    for (const auto *node : contact_nodes[layer_nr])
+                        if (!node->direct_contact) {
+                            bounds.emplace(print_z - node->height, 0.);
+                            break;
+                        }
             }
         }
 
@@ -6818,7 +6929,18 @@ std::vector<LayerHeightData> TreeSupport::plan_layer_heights()
     // In case of very large top z distance, one gap layer is not enough, we need to split it into multiple layers
     for (int layer_nr = 0; layer_nr < contact_nodes.size(); layer_nr++) {
         if (contact_nodes[layer_nr].empty()) continue;
-        SupportNode *node1 = contact_nodes[layer_nr].front();
+        auto &nodes = contact_nodes[layer_nr];
+        // Gap subdivision uses a virtual contact as its reference. A
+        // constrained tip is real material and never contributes a gap.
+        auto reference = std::find_if(nodes.begin(), nodes.end(), [](const SupportNode *node) { return !node->direct_contact; });
+        if (reference != nodes.begin()) {
+            for (auto *node : nodes)
+                if (node->direct_contact)
+                    node->height = layer_heights[layer_nr].height;
+        }
+        if (reference == nodes.end())
+            continue;
+        SupportNode *node1 = *reference;
         BOOST_LOG_TRIVIAL(debug) << format("node1->layer_nr,printz,height,distance_to_top: %d, %.2f,%.2f, %d", layer_nr, node1->print_z, node1->height, node1->distance_to_top)
                                  << ", object_layer_zs[" << layer_heights[layer_nr].obj_layer_nr << "]=" << m_object->get_layer(layer_heights[layer_nr].obj_layer_nr)->print_z;
         coordf_t new_height = layer_heights[layer_nr].height;
@@ -6838,6 +6960,8 @@ std::vector<LayerHeightData> TreeSupport::plan_layer_heights()
         BOOST_LOG_TRIVIAL(debug) << format("adjust node's height print_z[%d]=%.2f: (%.3f,%d)->(%.3f,%.3f,%d)", layer_nr, node1->print_z,
             node1->height, node1->distance_to_top, new_height, accum_height, -num_layers);
         for (SupportNode *node : contact_nodes[layer_nr]) {
+            if (node->direct_contact)
+                continue;
             node->height          = new_height;
             node->distance_to_top = -num_layers;
             node->support_roof_layers_below += num_layers - 1;
@@ -6850,6 +6974,89 @@ std::vector<LayerHeightData> TreeSupport::plan_layer_heights()
             BOOST_LOG_TRIVIAL(trace) << format("plan_layer_heights[%d] print_z, height: %.2f, %.2f",i, layer_heights[i].print_z, layer_heights[i].height);
     }
     return layer_heights;
+}
+
+// All centres that put the edge of the hollow tip on the requested extrusion
+// lie on a circle about the contact. Try the outward normal first.
+template<class Insert>
+static bool place_contact_rim(const Point &contact, const Vec2d &outward, double rim, const Polygons &blocked, double resolution,
+                              const Insert &insert)
+{
+    auto try_direction = [&](const Vec2d &direction) {
+        Point center = contact;
+        center += (rim * direction.normalized()).cast<coord_t>();
+        return !contains(blocked, center) && insert(center);
+    };
+    if (try_direction(outward))
+        return true;
+    Polygon locus = make_circle(rim, std::clamp(resolution, 1., rim));
+    locus.rotate(std::atan2(-outward.y(), -outward.x()));
+    locus.translate(contact);
+    // Clip the closed circle so an opening across its first vertex stays one arc.
+    for (auto &arc : diff_pl(Polygons{locus}, blocked)) {
+        arc.clip_end(0.5 * arc.length());
+        if (arc.points.size() >= 2 && try_direction((arc.last_point() - contact).cast<double>()))
+            return true;
+    }
+    return false;
+}
+
+Polygons TreeSupport::insert_anchor_points(size_t id, double scaled_tip_radius, size_t depth, const InsertTip &insert)
+{
+    auto &sites = m_anchor_sites[id];
+    const Layer &layer = *m_object->get_layer(id);
+    const double width = m_support_params.support_material_flow.scaled_width();
+    const double resolution = scaled<double>(m_print_config->resolution.value);
+    const size_t first = id - std::min(id, depth);
+    const double floor = m_object->get_layer(first)->bottom_z() - m_slicing_params.gap_object_support;
+    // Use the same collision boundaries as the tree nodes. Offset once
+    // for the actual rim, including just the layers crossed by this tip.
+    Polygons obstacles;
+    for (const Layer *below = layer.lower_layer; below && below->print_z > floor + EPSILON; below = below->lower_layer)
+        polygons_append(obstacles, to_polygons(node_collision(below->id(), m_support_params.gap_xy)));
+    for (size_t i = first; i <= id; ++i)
+        polygons_append(obstacles, m_anchor_sites[i].keep_out);
+
+    Polygons claimed;
+    auto request = [&](const IslandAnchorWall::Candidate &candidate) {
+        const Point &point = candidate.seam;
+        const auto island = std::find_if(layer.lslices.begin(), layer.lslices.end(), [&](const auto &p) { return p.contains(point); });
+        if (island == layer.lslices.end())
+            return false;
+        const Vec2d outward = (point.projection_onto(island->contour) - point).cast<double>();
+        const double distance = outward.norm();
+        const double rim = std::clamp(std::max(scaled_tip_radius - 0.5 * width, distance + 0.5 * width),
+                                      width, IslandAnchors::max_rim_radius * width);
+        if (distance == 0. || distance >= rim)
+            return false;
+        const double radius = rim + 0.5 * width;
+        const BoundingBox box = BoundingBox(point, point).inflated(coord_t(rim + radius));
+        auto blocked = ClipperUtils::clip_clipper_polygons_with_subject_bbox(obstacles, box);
+        polygons_append(blocked, claimed);
+        for (const auto &other : layer.lslices)
+            if (&other != &*island && box.overlap(get_extents(other)))
+                polygons_append(blocked, to_polygons(other));
+        blocked = offset(union_(blocked), radius, ClipperLib::jtRound, scale_(0.001));
+        blocked.push_back(island->contour);
+        return place_contact_rim(point, outward, rim, union_(blocked), resolution, [&](const Point &center) {
+            Polygon tip = IslandAnchors::disk(center, radius);
+            if (!insert(point, center, tip))
+                return false;
+            claimed.emplace_back(std::move(tip));
+            return true;
+        });
+    };
+    for (auto &wall : sites.walls) {
+        // A loop needs one start. Ends and reversals are independent.
+        auto start = std::find_if(wall.seams.begin(), wall.seams.end(), [&](const auto &candidate) {
+            return candidate.path_index != size_t(-1) && request(candidate);
+        });
+        if (start != wall.seams.end())
+            std::iter_swap(wall.seams.begin(), start);
+        for (const auto &point : wall.points)
+            request(point);
+    }
+    return claimed;
 }
 
 void TreeSupport::generate_contact_points()
@@ -6978,7 +7185,10 @@ void TreeSupport::generate_contact_points()
                 overhang_gap_height = m_object->get_layer(layer_nr - 1)->height;
             };
 
-            auto insert_point = [&](Point pt, const ExPolygon& overhang, double radius, bool force_add = false, bool add_interface=true) {
+            // A hollow tip occupies the sampling cell of the model contact.
+            // Only the node geometry needs the offset to the centre of the ring.
+            auto insert_point = [&](Point pt, const ExPolygon& overhang, double radius, bool force_add = false,
+                                    bool add_interface = true, const Point *center = nullptr) {
                 Point        hash_pos = pt / ((radius_scaled + 1) / 1);
                 SupportNode* contact_node = nullptr;
                 if (force_add || !already_inserted.count(hash_pos)) {
@@ -6991,7 +7201,7 @@ void TreeSupport::generate_contact_points()
                     // height=z_distance_top: it's height is exactly the gap distance (the layer height once pre-split)
                     // dist_mm_to_top=0: it directly contacts the bottom
                     if (bottom_z - overhang_top_z < m_object->get_layer(0)->print_z - EPSILON) return contact_node; // dont add it if overlapping with the initial layer
-                    contact_node = m_ts_data->create_node(pt, -overhang_gap_layers, layer_nr - 1, roof_layers + overhang_gap_layers, to_buildplate, SupportNode::NO_PARENT, bottom_z,
+                    contact_node = m_ts_data->create_node(center ? *center : pt, -overhang_gap_layers, layer_nr - 1, roof_layers + overhang_gap_layers, to_buildplate, SupportNode::NO_PARENT, bottom_z,
                                                           overhang_gap_height, 0, radius);
                     contact_node->overhang = overhang;
                     contact_node->is_sharp_tail = is_sharp_tail;
@@ -7012,6 +7222,22 @@ void TreeSupport::generate_contact_points()
                     outlines_below_grown = offset_ex(m_ts_data->m_layer_outlines_below[layer_nr - 1], scale_(config.support_object_xy_distance.value));
                 return *outlines_below_grown;
             };
+            // Insert the requested starts into the same node list before sampling the overhang.
+            if (layer_nr < m_anchor_sites.size() && !m_anchor_sites[layer_nr].walls.empty()) {
+                overhang_top_z = 0.;
+                overhang_gap_layers = 0;
+                overhang_gap_height = layer->lower_layer->height;
+                insert_anchor_points(layer_nr, scaled<double>(tip_radius), 1,
+                    [&](const Point &contact, const Point &center, const Polygon &tip) {
+                        const double radius = 0.5 * unscale<double>(get_extents(tip).size().x());
+                        auto *node = insert_point(contact, ExPolygon(tip), radius, false, false, &center);
+                        if (!node)
+                            return false;
+                        node->direct_contact = true;
+                        node->support_roof_layers_below = -1;
+                        return true;
+                    });
+            }
             for (const auto& overhang_with_type : layer->loverhangs_with_type)  {
                 const auto &overhang_part = overhang_with_type.first;
                 const auto &overhang_type = overhang_with_type.second;
@@ -7194,7 +7420,7 @@ void TreeSupport::insert_dropped_node(std::vector<SupportNode*>& nodes_layer, Su
     conflicting_node->support_roof_layers_below = std::max(conflicting_node->support_roof_layers_below, p_node->support_roof_layers_below);
 }
 
-TreeSupportData::TreeSupportData(const PrintObject &object, coordf_t xy_distance, coordf_t radius_sample_resolution)
+TreeSupportData::TreeSupportData(const PrintObject &object, coordf_t xy_distance, coordf_t radius_sample_resolution, const IslandAnchors *anchors)
     : m_xy_distance(xy_distance), m_radius_sample_resolution(radius_sample_resolution)
 {
     branch_scale_factor = tan(object.config().tree_support_branch_angle.value * M_PI / 180.);
@@ -7224,7 +7450,7 @@ TreeSupportData::TreeSupportData(const PrintObject &object, coordf_t xy_distance
         ExPolygons &outline            = m_layer_outlines[layer_nr];
         outline.clear();
         outline.reserve(layer->lslices.size());
-        for (const ExPolygon &poly : layer->lslices) { append(outline, union_ex_2( poly.simplify_p(scale_(m_radius_sample_resolution)))); }
+        for (const ExPolygon &poly : anchors ? anchors->slices(*layer) : layer->lslices) { append(outline, union_ex_2( poly.simplify_p(scale_(m_radius_sample_resolution)))); }
         // BBS multi-diameter: a merged band extrudes its retained footprint over the whole band, down to the
         // band bottom, where lslices may not contain it at all (a bridge underside sitting high in the band).
         // Overhang detection already places such an overhang at the band bottom, so the collision has to

@@ -115,6 +115,8 @@ namespace Slic3r {
 
 		// Polygons to be filled by the support pattern.
 		Polygons polygons;
+        // Subset of a transition layer reserved for dense, direct-contact tips.
+        Polygons anchor_polygons;
 		// Currently for the contact layers only.
 		std::unique_ptr<Polygons> contact_polygons;
 		std::unique_ptr<Polygons> overhang_polygons;
